@@ -615,6 +615,22 @@ def api_today_predict():
     return jsonify({"status": "ready", "combos": prediction["combos"][:6]})
 
 
+@app.post("/api/race/current")
+def api_current_race():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "開催場・レース番号を確認してください。"}), 400
+    code, race = payload.get("venue"), payload.get("race")
+    if (not isinstance(code, str) or not re.fullmatch(r"(?:0[1-9]|1[0-9]|2[0-4])", code)
+            or type(race) is not int or not 1 <= race <= 12):
+        return jsonify({"error": "開催場・レース番号を確認してください。"}), 400
+    identity = {"hiduke": datetime.now(JST).strftime("%Y%m%d"), "place_no": int(code), "race_no": race}
+    try:
+        return jsonify(get_verified_race(identity))
+    except (ValueError, requests.RequestException) as exc:
+        return jsonify({"error": fetch_error(exc)}), 502
+
+
 @app.route("/api/fetch", methods=["POST"])
 def api_fetch():
     payload = request.get_json(silent=True) or {}
@@ -810,14 +826,44 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let selectedVenue = VENUES[0];
     let selectedRace = 1;
 
-    let boats = [
-      { id: 1, label: '1号艇', grade: 'A1', winRate: 7.20, motor: 45.0, st: 0.13, exTime: 6.71, f: false },
-      { id: 2, label: '2号艇', grade: 'A2', winRate: 5.90, motor: 38.0, st: 0.15, exTime: 6.76, f: false },
-      { id: 3, label: '3号艇', grade: 'A2', winRate: 6.10, motor: 36.0, st: 0.16, exTime: 6.75, f: false },
-      { id: 4, label: '4号艇', grade: 'B1', winRate: 5.20, motor: 33.0, st: 0.17, exTime: 6.79, f: false },
-      { id: 5, label: '5号艇', grade: 'B1', winRate: 4.90, motor: 34.0, st: 0.18, exTime: 6.80, f: false },
-      { id: 6, label: '6号艇', grade: 'B2', winRate: 4.00, motor: 30.0, st: 0.20, exTime: 6.84, f: false }
-    ];
+    let boats = [];
+    let fetchAttempt = 0, predictAttempt = 0;
+    let sourceController = null;
+    let switchTimer = null;
+
+    function emptyBoats() {
+      return Array.from({ length: 6 }, (_, i) => ({
+        id: i + 1, label: (i + 1) + '号艇', grade: null,
+        winRate: null, motor: null, st: null, exTime: null, f: null
+      }));
+    }
+
+    function clearPrediction(label) {
+      document.getElementById('styleBadge').textContent = label;
+      document.getElementById('rankingOutput').textContent = '';
+      document.getElementById('combosOutput').textContent = '';
+    }
+
+    function invalidateRaceRequests() {
+      clearTimeout(switchTimer);
+      fetchAttempt++;
+      predictAttempt++;
+      sourceController?.abort();
+      sourceController = null;
+    }
+
+    function loadSelectedRace() {
+      invalidateRaceRequests();
+      boats = emptyBoats();
+      document.getElementById('raceUrlInput').value = '';
+      document.getElementById('pasteText').value = '';
+      const status = document.getElementById('fetchStatus');
+      status.classList.remove('hidden');
+      status.textContent = `${selectedVenue.name} ${selectedRace}R：取得中…`;
+      clearPrediction('データ取得中');
+      renderBoatInputs();
+      switchTimer = setTimeout(() => fetchRace(true), 180);
+    }
 
     function renderVenueGrid() {
       const grid = document.getElementById('venueGrid');
@@ -857,12 +903,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById('venueType').value = v.type;
       updateHeader();
       renderRaceBar();
-      renderBoatInputs();
-      runPredict();
+      loadSelectedRace();
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
 
     function showVenues() {
+      invalidateRaceRequests();
       document.getElementById('raceView').classList.add('hidden');
       document.getElementById('venuesView').classList.remove('hidden');
       document.getElementById('backBtn').classList.add('hidden');
@@ -885,9 +931,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       `).join('');
       bar.querySelectorAll('.r-btn').forEach(btn => {
         btn.addEventListener('click', () => {
-          selectedRace = Number(btn.dataset.r);
+          const next = Number(btn.dataset.r);
+          if (next === selectedRace) return;
+          selectedRace = next;
           updateHeader();
           renderRaceBar();
+          loadSelectedRace();
         });
       });
     }
@@ -928,10 +977,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     async function runPredict() {
-      if (boats.some(b => ['grade','winRate','motor','st','exTime','f'].some(k => b[k] == null))) {
-        document.getElementById('styleBadge').textContent = '未取得の項目があります';
-        document.getElementById('rankingOutput').textContent = '';
-        document.getElementById('combosOutput').textContent = '';
+      const id = ++predictAttempt;
+      if (boats.length !== 6 || boats.some(b => ['grade','winRate','motor','st','exTime','f'].some(k => b[k] == null))) {
+        clearPrediction('未取得の項目があります');
         return;
       }
       const env = {
@@ -940,13 +988,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         windSpeed: Number(document.getElementById('windSpeed').value) || 0,
         waveHeight: 1
       };
-      const res = await fetch('/api/predict', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ boats, env })
-      });
-      const data = await res.json();
-      if (data.error) return;
+      let data;
+      try {
+        const res = await fetch('/api/predict', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ boats, env })
+        });
+        data = await res.json();
+        if (!res.ok || data.error) throw new Error(data.error || '予想計算に失敗しました');
+      } catch (err) {
+        if (id === predictAttempt) clearPrediction('予想を更新できませんでした');
+        return;
+      }
+      if (id !== predictAttempt) return;
       document.getElementById('styleBadge').textContent = data.likelyStyle;
       document.getElementById('rankingOutput').innerHTML = data.ranked.map(b => `
         <div class="flex items-center justify-between p-2 rounded-xl border border-slate-100 bg-slate-50">
@@ -973,24 +1028,28 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     document.getElementById('backBtn').addEventListener('click', showVenues);
-    let fetchAttempt = 0;
-    document.getElementById('fetchBtn').addEventListener('click', async () => {
-      const id = ++fetchAttempt, venue = selectedVenue.code, race = selectedRace;
+    async function fetchRace(automatic = false) {
+      invalidateRaceRequests();
+      const id = fetchAttempt, venue = selectedVenue.code, race = selectedRace;
       const current = () => id === fetchAttempt && selectedVenue?.code === venue && selectedRace === race;
+      const controller = new AbortController();
+      sourceController = controller;
       const url = document.getElementById('raceUrlInput').value.trim();
       const status = document.getElementById('fetchStatus');
       status.classList.remove('hidden');
-      status.textContent = '取得中...';
+      status.textContent = `${selectedVenue.name} ${race}R：取得中…`;
       try {
-        const res = await fetch('/api/fetch', {
+        const res = await fetch(automatic ? '/api/race/current' : '/api/fetch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url, venue, race })
+          body: JSON.stringify(automatic ? { venue, race } : { url, venue, race }),
+          signal: controller.signal
         });
         const data = await res.json();
         if (!current()) return;
         if (!res.ok) {
-          status.textContent = data.error || '取得に失敗しました';
+          status.textContent = `${selectedVenue.name} ${race}R：${data.error || '取得に失敗しました'}`;
+          if (automatic) clearPrediction('レースデータ未取得');
           return;
         }
         boats = data.boats;
@@ -1000,20 +1059,30 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           ? `${data.raceName}：確認できた項目のみ反映。空欄は未取得です。`
           : `${data.raceName}：6艇分を反映しました（${data.source}）。`;
       } catch (err) {
-        if (current()) status.textContent = '通信エラーが発生しました。';
+        if (current()) {
+          status.textContent = `${selectedVenue.name} ${race}R：通信エラーが発生しました。`;
+          if (automatic) clearPrediction('レースデータ未取得');
+        }
+      } finally {
+        if (sourceController === controller) sourceController = null;
       }
-    });
+    }
+
+    document.getElementById('fetchBtn').addEventListener('click', () => fetchRace());
 
     document.getElementById('parseBtn').addEventListener('click', async () => {
       const text = document.getElementById('pasteText').value.trim();
       if (!text) return;
+      invalidateRaceRequests();
+      const id = fetchAttempt;
       const res = await fetch('/api/parse', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text })
       });
       const data = await res.json();
-      if (res.ok && data.boats) {
+      if (id === fetchAttempt && res.ok && data.boats) {
+        document.getElementById('fetchStatus').classList.add('hidden');
         boats = data.boats;
         renderBoatInputs();
         await runPredict();
