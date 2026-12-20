@@ -1,7 +1,10 @@
+import json
 import math
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List
+from urllib.parse import parse_qs, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -10,7 +13,7 @@ from flask import Flask, jsonify, render_template_string, request
 app = Flask(__name__)
 
 # Simple in-memory cache to avoid hammering target sites (5 minutes TTL)
-_FETCH_CACHE: Dict[str, Dict[str, Any]] = {}
+_FETCH_CACHE: Dict[tuple, Dict[str, Any]] = {}
 CACHE_TTL_SECONDS = 300
 REQUEST_TIMEOUT = 10
 
@@ -287,49 +290,228 @@ def api_predict():
     return jsonify(score_boats(boats, env, weights))
 
 
+BIYORI_ORIGIN = "https://kyoteibiyori.com"
+
+
+def race_identity(url):
+    parts = urlsplit(url)
+    if parts.scheme != "https" or parts.username or parts.password or parts.port is not None:
+        raise ValueError("競艇日和またはBOAT RACE公式のレース直リンクを入力してください。")
+    if parts.hostname in ("kyoteibiyori.com", "www.kyoteibiyori.com") and parts.path == "/race_shusso.php":
+        keys = ("hiduke", "place_no", "race_no")
+    elif parts.hostname in ("boatrace.jp", "www.boatrace.jp") and parts.path in (
+        "/owpc/pc/race/racelist", "/owpc/pc/race/beforeinfo", "/owpc/sp/race/racelist", "/owpc/sp/race/beforeinfo"
+    ):
+        keys = ("hd", "jcd", "rno")
+    else:
+        raise ValueError("Google経由ではなく、競艇日和またはBOAT RACE公式のレース直リンクを入力してください。")
+    query = parse_qs(parts.query, keep_blank_values=True)
+    if any(len(query.get(k, [])) != 1 for k in keys):
+        raise ValueError("日付・開催場・レース番号が入った直リンクを入力してください。")
+    day, venue, race = (query[k][0] for k in keys)
+    if not re.fullmatch(r"20[0-9]{6}", day) or not all(re.fullmatch(r"[0-9]{1,2}", v) for v in (venue, race)):
+        raise ValueError("レースURLの日付・開催場・レース番号を確認してください。")
+    datetime.strptime(day, "%Y%m%d")
+    venue, race = int(venue), int(race)
+    if not 1 <= venue <= 24 or not 1 <= race <= 12:
+        raise ValueError("レースURLの開催場・レース番号を確認してください。")
+    return {"hiduke": day, "place_no": venue, "race_no": race}
+
+
+def race_rows(rows, identity):
+    if not isinstance(rows, list) or len(rows) != 6:
+        raise ValueError("6艇分を確認できません。")
+    ordered = {}
+    racers = set()
+    for row in rows:
+        if not isinstance(row, dict) or any(str(row.get(k)) != str(v) for k, v in identity.items()):
+            raise ValueError("取得元の日付・開催場・レースが一致しません。")
+        lane, player = str(row.get("course")), str(row.get("player_no"))
+        if not re.fullmatch("[1-6]", lane) or not re.fullmatch("[0-9]{4}", player) or lane in ordered or player in racers:
+            raise ValueError("艇番・選手を6艇分照合できません。")
+        ordered[lane] = row
+        racers.add(player)
+    return [ordered[str(i)] for i in range(1, 7)]
+
+
+def verified_number(value, low, high):
+    raw = str(value).strip()
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", raw):
+        return None
+    n = float(raw)
+    return n if low <= n <= high else None
+
+
+def import_boats(roster, exhibition, identity):
+    roster = race_rows(roster, identity)
+    if exhibition is not None:
+        try:
+            exhibition = race_rows(exhibition, identity)
+            if any(str(a["player_no"]) != str(b["player_no"]) for a, b in zip(roster, exhibition)):
+                exhibition = None
+        except ValueError:
+            exhibition = None
+    boats = []
+    for n, row in enumerate(roster):
+        st = str(row.get("ave_start", ""))
+        f = str(row.get("flying", ""))
+        grade = row.get("kyubetsu")
+        boats.append({
+            "id": n + 1, "label": f"{n + 1}号艇",
+            "grade": grade if isinstance(grade, str) and grade in GRADE_BONUS else None,
+            "winRate": verified_number(row.get("zenkoku_shoritsu"), 0, 10),
+            "motor": verified_number(row.get("motor_niren"), 0, 100),
+            "st": int(st) / 100 if re.fullmatch(r"0[0-9]{2}", st) and int(st) > 0 else None,
+            "exTime": verified_number(exhibition[n].get("display"), 5, 9) if exhibition else None,
+            "f": int(f) > 0 if re.fullmatch(r"[0-9]+", f) else None,
+        })
+    return boats
+
+
+def fetch_biyori_race(identity):
+    # Requests go only to fixed, public endpoints; pasted URLs are not fetched.
+    with requests.Session() as session:
+        def send(method, path, **kwargs):
+            response = session.request(method, BIYORI_ORIGIN + path,
+                                       timeout=REQUEST_TIMEOUT, allow_redirects=False, **kwargs)
+            if response.status_code != 200:
+                raise ValueError(f"競艇日和の応答を取得できません（HTTP {response.status_code}）。")
+            return response
+        html = send("GET", "/race_shusso.php", params={**identity, "slider": 0})
+        soup = BeautifulSoup(html.content, "html.parser")
+        fields = {item.get("name"): item.get("value") for item in soup.select("input[name][value]")}
+        if any(fields.get(k) != str(v) for k, v in identity.items()):
+            raise ValueError("取得元の日付・開催場・レースが一致しません。")
+        token = re.search(r'var CSRF_TOKEN\s*=\s*"([^"]+)"', html.text)
+        if not token or not fields.get("race_name") or not fields.get("kaisai_key"):
+            raise ValueError("競艇日和の出走表を確認できません。")
+        body = {**identity, "race_name": fields["race_name"], "kaisai_key": fields["kaisai_key"],
+                "season": 2021, "term": 1, "taikai_count": int(fields.get("taikai_count") or "0"),
+                "group_no": int(fields.get("group_no") or "0"), "type": 0, "grade": 0}
+        result = send("POST", "/request_race_shusso_detail_v4.php",
+                      data={"data": json.dumps(body, ensure_ascii=False), "token": token[1]}).json()
+        roster = result.get("race_list") if isinstance(result, dict) else None
+        race_rows(roster, identity)
+        try:
+            exhibition = send("POST", "/request_chokuzen_info_v2.php",
+                              data={"data": json.dumps(identity)}).json()
+        except (ValueError, requests.RequestException):
+            exhibition = None
+        return import_boats(roster, exhibition, identity)
+
+
+BOATRACE_INDEX = "https://www.boatrace.jp/owpc/pc/race/index"
+JST = timezone(timedelta(hours=9))
+_SCHEDULE_CACHE = {}
+
+
+def daily_codes(html, day):
+    soup = BeautifulSoup(html, "html.parser")
+    codes = set()
+    for link in soup.select('a[href*="/race/racelist?"]'):
+        parsed = urlsplit(link["href"])
+        if parsed.path != "/owpc/pc/race/racelist" or parsed.netloc not in ("", "www.boatrace.jp"):
+            continue
+        q = parse_qs(parsed.query)
+        code = q.get("jcd", [""])[0].zfill(2)
+        if q.get("hd") == [day] and any(v["code"] == code for v in VENUES):
+            codes.add(code)
+    if not codes:
+        raise ValueError("公式の開催一覧を確認できませんでした。")
+    return codes
+
+
+def today_schedule():
+    day = datetime.now(JST).strftime("%Y%m%d")
+    now = time.monotonic()
+    if _SCHEDULE_CACHE.get("day") == day and now - _SCHEDULE_CACHE["ts"] < CACHE_TTL_SECONDS:
+        return _SCHEDULE_CACHE["data"]
+    response = requests.get(BOATRACE_INDEX, params={"hd": day}, timeout=REQUEST_TIMEOUT)
+    response.raise_for_status()
+    codes = daily_codes(response.content, day)
+    data = {"day": day, "venues": [v for v in VENUES if v["code"] in codes]}
+    _SCHEDULE_CACHE.update(day=day, ts=now, data=data)
+    return data
+
+
+def get_verified_race(identity):
+    key = tuple(identity[k] for k in ("hiduke", "place_no", "race_no"))
+    now = time.time()
+    cached = _FETCH_CACHE.get(key)
+    if cached and now - cached["ts"] < CACHE_TTL_SECONDS:
+        return {**cached["data"], "cached": True}
+    boats = fetch_biyori_race(identity)
+    missing = any(boat[k] is None for boat in boats for k in ("grade", "winRate", "motor", "st", "exTime", "f"))
+    data = {"raceName": f"{identity['hiduke']} {VENUES[identity['place_no'] - 1]['name']} {identity['race_no']}R",
+            "boats": boats, "missing": missing, "source": "ボートレース日和"}
+    if not missing:
+        if len(_FETCH_CACHE) >= 100:
+            _FETCH_CACHE.pop(next(iter(_FETCH_CACHE)))
+        _FETCH_CACHE[key] = {"ts": now, "data": data}
+    return {**data, "cached": False}
+
+
+def fetch_error(exc):
+    if isinstance(exc, requests.Timeout):
+        return "競艇日和の応答が時間内に届かず、出走表は未取得です。"
+    if isinstance(exc, requests.RequestException):
+        return "競艇日和に接続できず、出走表は未取得です。"
+    message = str(exc)
+    return message if any("\u3000" <= c <= "\u9fff" for c in message) else "競艇日和の出走表を確認できず、未取得です。"
+
+
+@app.get("/api/today")
+def api_today():
+    try:
+        return jsonify(today_schedule())
+    except (ValueError, requests.RequestException):
+        return jsonify({"error": "公式の開催一覧を取得できませんでした。"}), 502
+
+
+@app.post("/api/today/predict")
+def api_today_predict():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "レースの指定を確認してください。"}), 400
+    code, race = payload.get("venue"), payload.get("race")
+    if not isinstance(code, str) or not re.fullmatch(r"(?:0[1-9]|1[0-9]|2[0-4])", code) or type(race) is not int or not 1 <= race <= 12:
+        return jsonify({"error": "開催場とレース番号を確認してください。"}), 400
+    try:
+        schedule = today_schedule()
+    except (ValueError, requests.RequestException):
+        return jsonify({"error": "公式の開催一覧を取得できませんでした。"}), 502
+    if payload.get("day") != schedule["day"]:
+        return jsonify({"error": "日付が変わりました。開催一覧の取得からやり直してください。"}), 409
+    venue = next((v for v in schedule["venues"] if v["code"] == code), None)
+    if venue is None:
+        return jsonify({"error": "本日の開催一覧にない場です。"}), 404
+    try:
+        data = get_verified_race({"hiduke": schedule["day"], "place_no": int(code), "race_no": race})
+    except (ValueError, requests.RequestException) as exc:
+        return jsonify({"error": fetch_error(exc)}), 502
+    if data["missing"]:
+        roster_fields = ("grade", "winRate", "motor", "st", "f")
+        missing = any(b[k] is None for b in data["boats"] for k in roster_fields)
+        return jsonify({"status": "waiting", "reason": "出走表の項目が未取得" if missing else "展示タイムが未取得"})
+    env = {"venueType": venue["type"], "windDir": "calm", "windSpeed": 0, "waveHeight": 1}
+    prediction = score_boats(data["boats"], env, DEFAULT_WEIGHTS)
+    return jsonify({"status": "ready", "combos": prediction["combos"][:6]})
+
+
 @app.route("/api/fetch", methods=["POST"])
 def api_fetch():
     payload = request.get_json(silent=True) or {}
-    url = str(payload.get("url", "")).strip()
-    if not url.startswith(("http://", "https://")):
-        return jsonify({"error": "有効な http(s) URL を入力してください"}), 400
-
-    now = time.time()
-    cached = _FETCH_CACHE.get(url)
-    if cached and now - cached["ts"] < CACHE_TTL_SECONDS:
-        return jsonify({**cached["data"], "cached": True})
-
-    headers = {
-        "User-Agent": "KyoteiYosouLab/1.0 (+personal-use; respect-rate-limit)"
-    }
     try:
-        resp = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
-        resp.raise_for_status()
-        resp.encoding = resp.apparent_encoding or "utf-8"
-    except requests.RequestException as exc:
-        return (
-            jsonify(
-                {
-                    "error": f"ページを取得できませんでした（サイト側の制限またはURL誤りの可能性があります）: {exc}"
-                }
-            ),
-            502,
-        )
-
-    soup = BeautifulSoup(resp.text, "html.parser")
-    for tag in soup(["script", "style", "noscript"]):
-        tag.decompose()
-    text = soup.get_text("\n")
-    boats = parse_boats_from_text(text)
-
-    title = soup.title.string.strip() if soup.title and soup.title.string else "取得レース"
-    data = {
-        "raceName": title[:40],
-        "boats": boats,
-        "note": "自動抽出の結果です。対象サイトの表構造により数値がずれる場合があるため、確認・微調整してください。",
-    }
-    _FETCH_CACHE[url] = {"ts": now, "data": data}
-    return jsonify({**data, "cached": False})
+        identity = race_identity(str(payload.get("url", "")).strip())
+        if (str(payload.get("venue", "")).lstrip("0") != str(identity["place_no"])
+                or str(payload.get("race", "")) != str(identity["race_no"])):
+            raise ValueError("画面の開催場・レース番号とリンクが一致しません。")
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    try:
+        return jsonify(get_verified_race(identity))
+    except (ValueError, requests.RequestException) as exc:
+        return jsonify({"error": fetch_error(exc)}), 502
 
 
 @app.route("/api/parse", methods=["POST"])
@@ -413,6 +595,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm bg-slate-600"></span>波乱注意</span>
       </div>
     </div>
+
+    <section class="bg-white rounded-xl border border-sky-200 p-3 space-y-2">
+      <button id="allRaceBtn" type="button" class="px-3 py-2 rounded-lg bg-sky-700 text-white text-sm font-bold disabled:opacity-50">本日の全レース予想</button>
+      <button id="retryRaceBtn" type="button" class="hidden px-3 py-2 rounded-lg border border-sky-300 text-sky-800 text-xs font-bold">未取得分だけ再確認</button>
+      <p class="text-xs text-slate-600">開催場ごとに1〜12R。展示未取得は予想を出さず、取れた順に表示します。締切後の結果は参考用です。</p>
+      <p id="allRaceStatus" class="text-xs font-bold text-sky-900" role="status"></p>
+      <div id="allRaceResults" class="space-y-2"></div>
+    </section>
 
     <div id="venueGrid" class="grid grid-cols-4 gap-2">
       <!-- Populated by JS -->
@@ -592,31 +782,41 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="col-span-2 flex items-center gap-0.5">
             <span class="w-5 h-5 rounded flex items-center justify-center font-extrabold text-[11px] shrink-0 boat-${b.id}">${b.id}</span>
             <select data-id="${b.id}" data-f="grade" class="bi border border-slate-200 rounded px-0.5 py-1 text-[10px] font-bold bg-white">
+              ${b.grade == null ? '<option value="" selected disabled>未取得</option>' : ''}
               ${['A1','A2','B1','B2'].map(g => `<option ${b.grade===g?'selected':''}>${g}</option>`).join('')}
             </select>
           </div>
-          <input data-id="${b.id}" data-f="winRate" type="number" step="0.01" value="${b.winRate}" class="bi col-span-2 border border-slate-200 rounded px-1 py-1 text-right bg-white text-[11px]" />
-          <input data-id="${b.id}" data-f="motor" type="number" step="0.1" value="${b.motor}" class="bi col-span-2 border border-slate-200 rounded px-1 py-1 text-right bg-white text-[11px]" />
-          <input data-id="${b.id}" data-f="st" type="number" step="0.01" value="${b.st}" class="bi col-span-2 border border-slate-200 rounded px-1 py-1 text-right bg-white text-[11px]" />
-          <input data-id="${b.id}" data-f="exTime" type="number" step="0.01" value="${b.exTime}" class="bi col-span-3 border border-slate-200 rounded px-1 py-1 text-right bg-white text-[11px]" />
+          <input data-id="${b.id}" data-f="winRate" type="number" step="0.01" value="${b.winRate ?? ''}" placeholder="未取得" class="bi col-span-2 border border-slate-200 rounded px-1 py-1 text-right bg-white text-[11px]" />
+          <input data-id="${b.id}" data-f="motor" type="number" step="0.1" value="${b.motor ?? ''}" placeholder="未取得" class="bi col-span-2 border border-slate-200 rounded px-1 py-1 text-right bg-white text-[11px]" />
+          <input data-id="${b.id}" data-f="st" type="number" step="0.01" value="${b.st ?? ''}" placeholder="未取得" class="bi col-span-2 border border-slate-200 rounded px-1 py-1 text-right bg-white text-[11px]" />
+          <input data-id="${b.id}" data-f="exTime" type="number" step="0.01" value="${b.exTime ?? ''}" placeholder="未取得" class="bi col-span-3 border border-slate-200 rounded px-1 py-1 text-right bg-white text-[11px]" />
           <label class="col-span-1 text-center text-[10px] font-bold">
             <input data-id="${b.id}" data-f="f" type="checkbox" ${b.f?'checked':''} class="bi accent-rose-600" />
           </label>
         </div>
       `).join('');
       wrap.querySelectorAll('.bi').forEach(el => {
+        if (el.type === 'checkbox' && boats.find(b => b.id === Number(el.dataset.id))?.f == null) {
+          el.indeterminate = true; el.title = 'F数未取得';
+        }
         el.addEventListener('change', e => {
           const b = boats.find(x => x.id === Number(e.target.dataset.id));
           const f = e.target.dataset.f;
           if (!b) return;
           if (e.target.type === 'checkbox') b[f] = e.target.checked;
-          else if (e.target.type === 'number') b[f] = Number(e.target.value) || 0;
+          else if (e.target.type === 'number') b[f] = e.target.value === '' && b[f] === null ? null : Number(e.target.value) || 0;
           else b[f] = e.target.value;
         });
       });
     }
 
     async function runPredict() {
+      if (boats.some(b => ['grade','winRate','motor','st','exTime','f'].some(k => b[k] == null))) {
+        document.getElementById('styleBadge').textContent = '未取得の項目があります';
+        document.getElementById('rankingOutput').textContent = '';
+        document.getElementById('combosOutput').textContent = '';
+        return;
+      }
       const env = {
         venueType: document.getElementById('venueType').value,
         windDir: document.getElementById('windDir').value,
@@ -656,7 +856,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     document.getElementById('backBtn').addEventListener('click', showVenues);
+    let fetchAttempt = 0;
     document.getElementById('fetchBtn').addEventListener('click', async () => {
+      const id = ++fetchAttempt, venue = selectedVenue.code, race = selectedRace;
+      const current = () => id === fetchAttempt && selectedVenue?.code === venue && selectedRace === race;
       const url = document.getElementById('raceUrlInput').value.trim();
       const status = document.getElementById('fetchStatus');
       status.classList.remove('hidden');
@@ -665,9 +868,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const res = await fetch('/api/fetch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url })
+          body: JSON.stringify({ url, venue, race })
         });
         const data = await res.json();
+        if (!current()) return;
         if (!res.ok) {
           status.textContent = data.error || '取得に失敗しました';
           return;
@@ -675,9 +879,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         boats = data.boats;
         renderBoatInputs();
         await runPredict();
-        status.textContent = `${data.raceName} を反映しました。数値にズレがないか確認してください。`;
+        if (current()) status.textContent = data.missing
+          ? `${data.raceName}：確認できた項目のみ反映。空欄は未取得です。`
+          : `${data.raceName}：6艇分を反映しました（${data.source}）。`;
       } catch (err) {
-        status.textContent = '通信エラーが発生しました';
+        if (current()) status.textContent = '通信エラーが発生しました。';
       }
     });
 
@@ -698,6 +904,85 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     });
 
     document.getElementById('predictBtn').addEventListener('click', runPredict);
+
+    const allBtn = document.getElementById('allRaceBtn');
+    const retryBtn = document.getElementById('retryRaceBtn');
+    const allStatus = document.getElementById('allRaceStatus');
+    const allResults = document.getElementById('allRaceResults');
+    let batch = null;
+    let batchRunning = false;
+
+    function prepareBatch(schedule) {
+      allResults.replaceChildren();
+      const rows = [];
+      for (const venue of schedule.venues) {
+        const group = document.createElement('details');
+        group.className = 'border border-sky-100 rounded-lg p-2 text-xs';
+        const title = document.createElement('summary');
+        title.textContent = venue.name;
+        group.appendChild(title);
+        for (let race = 1; race <= 12; race++) {
+          const line = document.createElement('div');
+          line.className = 'py-1 border-t border-slate-100';
+          line.textContent = race + 'R：確認待ち';
+          group.appendChild(line);
+          rows.push({ venue: venue.code, race, status: 'pending', line });
+        }
+        allResults.appendChild(group);
+      }
+      return { day: schedule.day, rows };
+    }
+
+    async function runBatch(retryOnly = false) {
+      if (batchRunning) return;
+      batchRunning = true;
+      allBtn.disabled = retryBtn.disabled = true;
+      retryBtn.classList.add('hidden');
+      try {
+        if (!retryOnly) {
+          allStatus.textContent = '公式の開催一覧を確認中…';
+          const res = await fetch('/api/today', { cache: 'no-store' });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error);
+          batch = prepareBatch(data);
+        }
+        if (!batch) return;
+        const queue = batch.rows.filter(row => row.status !== 'ready');
+        const count = () => batch.rows.filter(row => row.status === 'ready').length;
+        for (const [i, row] of queue.entries()) {
+          allStatus.textContent = batch.day + '：' + (i + 1) + '/' + queue.length + '件を確認中（予想 ' + count() + '/' + batch.rows.length + '件）';
+          try {
+            const res = await fetch('/api/today/predict', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ day: batch.day, venue: row.venue, race: row.race })
+            });
+            const data = await res.json();
+            if (res.status === 409) throw Object.assign(new Error(data.error), { dayChanged: true });
+            if (!res.ok) throw new Error(data.error || '取得できませんでした');
+            row.status = data.status;
+            row.line.textContent = row.race + 'R：' + (data.status === 'ready'
+              ? data.combos.map(c => c.key + ' (' + c.prob + '%)').join('、')
+              : data.reason);
+          } catch (err) {
+            if (err.dayChanged) throw err;
+            row.status = 'error';
+            row.line.textContent = row.race + 'R：未取得（' + (err.message || '通信エラー') + '）';
+          }
+        }
+        const waiting = batch.rows.filter(row => row.status === 'waiting').length;
+        const errors = batch.rows.filter(row => row.status === 'error').length;
+        allStatus.textContent = batch.day + '：予想 ' + count() + '/' + batch.rows.length + '件、データ不足 ' + waiting + '件、取得失敗 ' + errors + '件';
+      } catch (err) {
+        allStatus.textContent = err.message || '開催一覧を取得できませんでした。';
+      } finally {
+        batchRunning = false;
+        allBtn.disabled = retryBtn.disabled = false;
+        if (batch?.rows.some(row => row.status !== 'ready')) retryBtn.classList.remove('hidden');
+      }
+    }
+
+    allBtn.addEventListener('click', () => runBatch());
+    retryBtn.addEventListener('click', () => runBatch(true));
 
     renderVenueGrid();
   </script>
