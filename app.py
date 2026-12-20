@@ -749,6 +749,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div id="allRaceResults" class="space-y-2"></div>
     </section>
 
+    <details id="predictionHistory" class="bg-white rounded-xl border border-sky-200 p-3 text-xs">
+      <summary class="cursor-pointer font-bold">保存した予想</summary>
+      <p class="my-2 text-slate-600">このブラウザに保存した個別レースの初回予想です。公式結果・的中表示は含みません。</p>
+      <div id="historyList">読み込み中…</div>
+      <button type="button" id="historyMore" class="hidden mt-2 px-2 py-1 rounded border border-sky-300">さらに表示</button>
+    </details>
+
     <div id="venueGrid" class="grid grid-cols-4 gap-2">
       <!-- Populated by JS -->
     </div>
@@ -825,6 +832,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <h2 class="text-sm font-extrabold">3. 予想結果</h2>
         <span id="styleBadge" class="text-xs font-bold px-2.5 py-1 rounded-full bg-slate-900 text-white">--</span>
       </div>
+      <p id="predictionSaveStatus" class="text-xs text-slate-600" aria-live="polite"></p>
       <div id="rankingOutput" class="space-y-1.5"></div>
       <div class="pt-2 border-t border-slate-100">
         <div class="text-[11px] font-bold text-slate-500 mb-1.5">おすすめ3連単（上位6点）</div>
@@ -872,10 +880,120 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const status = document.getElementById('fetchStatus');
       status.classList.remove('hidden');
       status.textContent = `${selectedVenue.name} ${selectedRace}R：取得中…`;
+      historyStatus.textContent = '';
       clearPrediction('データ取得中');
       renderBoatInputs();
       switchTimer = setTimeout(() => fetchRace(true), 180);
     }
+
+    const historyBox = document.getElementById('predictionHistory');
+    const historyMore = document.getElementById('historyMore');
+    const historyStatus = document.getElementById('predictionSaveStatus');
+    let historyLimit = 30;
+    let historyRender = 0;
+    let dbOpen;
+
+    function predictionDb() {
+      if (!dbOpen) {
+        dbOpen = new Promise((resolve, reject) => {
+          const req = indexedDB.open('kyotei-cloud-predictions', 1);
+          req.onupgradeneeded = () => {
+            const store = req.result.createObjectStore('first', {keyPath:'key'});
+            store.createIndex('bySavedAt','savedAt');
+          };
+          req.onsuccess = () => {
+            const db = req.result;
+            db.onversionchange = () => { db.close(); dbOpen = null; };
+            resolve(db);
+          };
+          req.onerror = () => reject(req.error);
+          req.onblocked = () => reject(new Error('保存領域を開けません'));
+        }).catch(err => { dbOpen = null; throw err; });
+      }
+      return dbOpen;
+    }
+
+    async function addFirstPrediction(record) {
+      const db = await predictionDb();
+      return new Promise((resolve,reject) => {
+        const tx = db.transaction('first','readwrite');
+        const req = tx.objectStore('first').add(record);
+        let existing = false;
+        req.onerror = event => {
+          if (req.error?.name === 'ConstraintError') { existing = true; event.preventDefault(); }
+        };
+        tx.oncomplete = () => resolve(!existing);
+        tx.onabort = () => reject(tx.error || req.error || new Error('保存できません'));
+      });
+    }
+
+    async function readPredictions(limit) {
+      const db = await predictionDb();
+      return new Promise((resolve,reject) => {
+        const req = db.transaction('first','readonly').objectStore('first').index('bySavedAt').openCursor(null,'prev');
+        const rows = [];
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor || rows.length >= limit) { resolve(rows); return; }
+          rows.push(cursor.value);
+          cursor.continue();
+        };
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    function phaseLabel(phase) { return phase === 'pre' ? '展示前' : '展示後'; }
+
+    async function displayHistory() {
+      const id = ++historyRender;
+      const list = document.getElementById('historyList');
+      try {
+        const rows = await readPredictions(historyLimit + 1);
+        if (id !== historyRender) return;
+        const fmt = new Intl.DateTimeFormat('ja-JP',{
+          timeZone:'Asia/Tokyo', year:'numeric', month:'numeric', day:'numeric',
+          hour:'2-digit', minute:'2-digit', second:'2-digit'});
+        list.replaceChildren();
+        if (!rows.length) list.textContent = 'まだ保存された予想はありません。';
+        for (const row of rows.slice(0,historyLimit)) {
+          const item = document.createElement('article');
+          item.className = 'p-2 border-t border-slate-200';
+          const title = document.createElement('div');
+          title.className = 'font-bold';
+          title.textContent = row.day.replace(/^(\d{4})(\d{2})(\d{2})$/,'$1/$2/$3') + ' ' + row.venueName + ' ' + row.race + 'R｜' + phaseLabel(row.phase);
+          const stamp = document.createElement('div');
+          stamp.textContent = '初回保存：' + fmt.format(new Date(row.savedAt)) + '（日本時間）';
+          const combos = document.createElement('div');
+          combos.textContent = row.combos.map(c=>c.key).join('、');
+          item.append(title, stamp, combos);
+          list.append(item);
+        }
+        historyMore.classList.toggle('hidden',rows.length <= historyLimit);
+      } catch {
+        if (id !== historyRender) return;
+        list.textContent = 'このブラウザの保存履歴を開けませんでした。';
+        historyMore.classList.add('hidden');
+      }
+    }
+
+    async function rememberFirstPrediction(identity, phase, combos, current) {
+      const valid = Array.isArray(combos) && combos.length > 0 &&
+        combos.every(c => typeof c.key === 'string' && /^[1-6]-[1-6]-[1-6]$/.test(c.key) &&
+          typeof c.prob === 'number' && Number.isFinite(c.prob));
+      if (!identity || !valid) return;
+      const key = [identity.day, identity.venue, identity.race, phase].join(':');
+      const entry = {...identity, key, phase, savedAt: new Date().toISOString(), combos: combos.map(({key,prob})=>({key,prob}))};
+      try {
+        const added = await addFirstPrediction(entry);
+        if (current()) historyStatus.textContent = phaseLabel(phase) + (added ? 'の初回予想を保存しました' : 'の初回予想は保存済み（上書きなし）');
+        if (historyBox.open) void displayHistory();
+      } catch {
+        if (current()) historyStatus.textContent = 'このブラウザに予想を保存できませんでした。';
+      }
+    }
+
+    historyBox.addEventListener('toggle', () => { if (historyBox.open) void displayHistory(); });
+    historyMore.addEventListener('click', () => { historyLimit += 30; void displayHistory(); });
 
     function renderVenueGrid() {
       const grid = document.getElementById('venueGrid');
@@ -995,7 +1113,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       });
     }
 
-    async function runPredict() {
+    async function runPredict(saveIdentity = null) {
       const id = ++predictAttempt;
       if (boats.length !== 6 || boats.some(b => ['grade','winRate','motor','st','exTime','f'].some(k => b[k] == null))) {
         clearPrediction('未取得の項目があります');
@@ -1044,6 +1162,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <span class="text-sky-700">${c.prob}%</span>
         </div>
       `).join('');
+      if (saveIdentity) void rememberFirstPrediction(saveIdentity, 'post', data.combos.slice(0, 6), () => id === predictAttempt);
     }
 
     document.getElementById('backBtn').addEventListener('click', showVenues);
@@ -1073,7 +1192,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         boats = data.boats;
         renderBoatInputs();
-        await runPredict();
+        const day = /^([0-9]{8})\s/.exec(data.raceName || '')?.[1];
+        const identity = day ? {day, venue, race, venueName:selectedVenue.name} : null;
+        await runPredict(identity);
         if (current()) status.textContent = data.missing
           ? `${data.raceName}：確認できた項目のみ反映。空欄は未取得です。`
           : `${data.raceName}：6艇分を反映しました（${data.source}）。`;
@@ -1093,6 +1214,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const text = document.getElementById('pasteText').value.trim();
       if (!text) return;
       invalidateRaceRequests();
+      historyStatus.textContent = '';
       const id = fetchAttempt;
       const res = await fetch('/api/parse', {
         method: 'POST',
@@ -1108,7 +1230,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     });
 
-    document.getElementById('predictBtn').addEventListener('click', runPredict);
+    document.getElementById('predictBtn').addEventListener('click', () => runPredict());
 
     const allBtn = document.getElementById('allRaceBtn');
     const retryBtn = document.getElementById('retryRaceBtn');
