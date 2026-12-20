@@ -343,6 +343,13 @@ def verified_number(value, low, high):
     return n if low <= n <= high else None
 
 
+def racer_display_name(value):
+    if not isinstance(value, str):
+        return None
+    name = " ".join(value.split())
+    return name if 1 <= len(name) <= 45 and name not in ("-", "－", "―", "—") else None
+
+
 def import_boats(roster, exhibition, identity):
     roster = race_rows(roster, identity)
     if exhibition is not None:
@@ -359,6 +366,7 @@ def import_boats(roster, exhibition, identity):
         grade = row.get("kyubetsu")
         boats.append({
             "id": n + 1, "label": f"{n + 1}号艇",
+            "racerName": racer_display_name(row.get("player_name")),
             "grade": grade if isinstance(grade, str) and grade in GRADE_BONUS else None,
             "winRate": verified_number(row.get("zenkoku_shoritsu"), 0, 10),
             "motor": verified_number(row.get("motor_niren"), 0, 100),
@@ -496,6 +504,8 @@ def parse_official(html, page, identity):
         if page == "beforeinfo":
             row["exTime"] = verified_number(cells[4].get_text(strip=True), 5, 9)
         else:
+            name_link = cells[2].select_one('a[href*="toban="]')
+            row["racerName"] = racer_display_name(name_link.get_text(strip=True) if name_link else None)
             grades = set(cells[2].stripped_strings) & GRADE_BONUS.keys()
             start = list(cells[3].stripped_strings)
             national = list(cells[4].stripped_strings)
@@ -525,6 +535,8 @@ def official_fill(boats, identity):
             boats, used = official, True
         elif official and all(a["_player"] == b["_player"] for a, b in zip(boats, official)):
             for a, b in zip(boats, official):
+                if not a.get("racerName") and b.get("racerName"):
+                    a["racerName"] = b["racerName"]
                 for k in ROSTER_FIELDS:
                     if a[k] is None and b[k] is not None:
                         a[k], used = b[k], True
@@ -945,8 +957,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const wrap = document.getElementById('boatInputs');
       wrap.innerHTML = boats.map(b => `
         <div class="grid grid-cols-12 gap-1 items-center text-xs bg-slate-50 p-1.5 rounded-xl border border-slate-100">
-          <div class="col-span-2 flex items-center gap-0.5">
+          <div class="col-span-12 flex items-center gap-2 min-w-0">
             <span class="w-5 h-5 rounded flex items-center justify-center font-extrabold text-[11px] shrink-0 boat-${b.id}">${b.id}</span>
+            <span class="racer-name font-bold break-words" data-boat="${b.id}"></span>
+          </div>
+          <div class="col-span-2 flex items-center gap-0.5">
             <select data-id="${b.id}" data-f="grade" class="bi border border-slate-200 rounded px-0.5 py-1 text-[10px] font-bold bg-white">
               ${b.grade == null ? '<option value="" selected disabled>未取得</option>' : ''}
               ${['A1','A2','B1','B2'].map(g => `<option ${b.grade===g?'selected':''}>${g}</option>`).join('')}
@@ -961,6 +976,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </label>
         </div>
       `).join('');
+      wrap.querySelectorAll('.racer-name').forEach(el => {
+        const boat = boats.find(b => b.id === Number(el.dataset.boat));
+        el.textContent = boat?.racerName || '選手名未取得';
+      });
       wrap.querySelectorAll('.bi').forEach(el => {
         if (el.type === 'checkbox' && boats.find(b => b.id === Number(el.dataset.id))?.f == null) {
           el.indeterminate = true; el.title = 'F数未取得';
@@ -993,7 +1012,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const res = await fetch('/api/predict', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ boats, env })
+          body: JSON.stringify({ boats: boats.map(({ racerName, ...boat }) => boat), env })
         });
         data = await res.json();
         if (!res.ok || data.error) throw new Error(data.error || '予想計算に失敗しました');
