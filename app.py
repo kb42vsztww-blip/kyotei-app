@@ -3,6 +3,7 @@ import math
 import re
 import time
 from datetime import datetime, timedelta, timezone
+from threading import Lock
 from typing import Any, Dict, List
 from urllib.parse import parse_qs, urlsplit
 
@@ -397,7 +398,9 @@ def fetch_biyori_race(identity):
                               data={"data": json.dumps(identity)}).json()
         except (ValueError, requests.RequestException):
             exhibition = None
-        return import_boats(roster, exhibition, identity)
+        boats = import_boats(roster, exhibition, identity)
+        return [{**boat, "_player": str(row["player_no"])}
+                for boat, row in zip(boats, race_rows(roster, identity))]
 
 
 BOATRACE_INDEX = "https://www.boatrace.jp/owpc/pc/race/index"
@@ -434,20 +437,134 @@ def today_schedule():
     return data
 
 
+OFFICIAL_BASE = "https://www.boatrace.jp/owpc/pc/race/"
+ROSTER_FIELDS = ("grade", "winRate", "motor", "st", "f")
+AUTO_FIELDS = ROSTER_FIELDS + ("exTime",)
+_OFFICIAL_LOCK = Lock()
+_official_next = 0.0
+
+
+def official_get(page, identity):
+    global _official_next
+    query = {"hd": identity["hiduke"], "jcd": f"{identity['place_no']:02d}", "rno": identity["race_no"]}
+    with _OFFICIAL_LOCK:
+        delay = _official_next - time.monotonic()
+        if delay > 2:
+            raise ValueError("公式の取得を一時停止しています。")
+        if delay > 0:
+            time.sleep(delay)
+        _official_next = time.monotonic() + 1
+        response = requests.get(OFFICIAL_BASE + page, params=query, timeout=(3, 4), allow_redirects=False)
+        if response.status_code in (403, 429, 503):
+            _official_next = time.monotonic() + 60
+        response.raise_for_status()
+        if response.status_code != 200:
+            raise ValueError("公式のレース情報を取得できません。")
+    return parse_official(response.content, page, identity)
+
+
+def parse_official(html, page, identity):
+    soup = BeautifulSoup(html, "html.parser")
+    active = soup.select_one(".tab3_tabs > li.is-active")
+    title = {"racelist": "出走表", "beforeinfo": "直前情報"}[page]
+    if active is None or active.get_text(strip=True) != title:
+        raise ValueError("公式のページ種別が一致しません。")
+    links = []
+    for anchor in active.parent.select('a[href*="/race/raceresult?"]'):
+        parts = urlsplit(anchor["href"])
+        if parts.path == "/owpc/pc/race/raceresult" and parts.netloc in ("", "www.boatrace.jp"):
+            links.append(parse_qs(parts.query))
+    expected = {"hd": [identity["hiduke"]], "jcd": [f"{identity['place_no']:02d}"],
+                "rno": [str(identity["race_no"])]}
+    if len(links) != 1 or any(links[0].get(k) != v for k, v in expected.items()):
+        raise ValueError("公式の開催日・場・レースが一致しません。")
+    rows = []
+    for lane in range(1, 7):
+        markers = soup.select(f"td.is-boatColor{lane}.is-fs14")
+        if len(markers) != 1 or int(markers[0].get_text(strip=True)) != lane:
+            raise ValueError("公式の艇番を照合できません。")
+        cells = markers[0].parent.find_all("td", recursive=False)
+        if len(cells) < (7 if page == "racelist" else 5):
+            raise ValueError("公式の6艇分を確認できません。")
+        ids = set()
+        for anchor in cells[2].select('a[href*="toban="]'):
+            p = urlsplit(anchor["href"])
+            ids.update(parse_qs(p.query).get("toban", []))
+        if len(ids) != 1 or not re.fullmatch(r"[0-9]{4}", next(iter(ids))):
+            raise ValueError("公式の選手を照合できません。")
+        row = {"id": lane, "label": f"{lane}号艇", "_player": next(iter(ids))}
+        if page == "beforeinfo":
+            row["exTime"] = verified_number(cells[4].get_text(strip=True), 5, 9)
+        else:
+            grades = set(cells[2].stripped_strings) & GRADE_BONUS.keys()
+            start = list(cells[3].stripped_strings)
+            national = list(cells[4].stripped_strings)
+            motor = list(cells[6].stripped_strings)
+            flying = re.fullmatch(r"F([0-9]+)", start[0]) if len(start) == 3 else None
+            row.update(grade=next(iter(grades)) if len(grades) == 1 else None,
+                       winRate=verified_number(national[0], 0, 10) if len(national) == 3 else None,
+                       motor=verified_number(motor[1], 0, 100) if len(motor) == 3 else None,
+                       st=verified_number(start[2], .01, .99) if len(start) == 3 else None,
+                       f=int(flying[1]) > 0 if flying else None,
+                       exTime=None)
+        rows.append(row)
+    if len({b["_player"] for b in rows}) != 6:
+        raise ValueError("公式の選手が重複しています。")
+    return rows
+
+
+def official_fill(boats, identity):
+    boats = [dict(boat) for boat in boats] if boats else None
+    used = False
+    if not boats or any(b[k] is None for b in boats for k in ROSTER_FIELDS):
+        try:
+            official = official_get("racelist", identity)
+        except (ValueError, requests.RequestException):
+            official = None
+        if official and not boats:
+            boats, used = official, True
+        elif official and all(a["_player"] == b["_player"] for a, b in zip(boats, official)):
+            for a, b in zip(boats, official):
+                for k in ROSTER_FIELDS:
+                    if a[k] is None and b[k] is not None:
+                        a[k], used = b[k], True
+    if not boats:
+        raise ValueError("競艇日和・BOAT RACE公式から出走表を確認できませんでした。")
+    if any(b["exTime"] is None for b in boats) and not any(b[k] is None for b in boats for k in ROSTER_FIELDS):
+        try:
+            official = official_get("beforeinfo", identity)
+        except (ValueError, requests.RequestException):
+            official = None
+        if official and all(a["_player"] == b["_player"] for a, b in zip(boats, official)):
+            for a, b in zip(boats, official):
+                if a["exTime"] is None and b["exTime"] is not None:
+                    a["exTime"], used = b["exTime"], True
+    return boats, used
+
+
 def get_verified_race(identity):
     key = tuple(identity[k] for k in ("hiduke", "place_no", "race_no"))
     now = time.time()
     cached = _FETCH_CACHE.get(key)
     if cached and now - cached["ts"] < CACHE_TTL_SECONDS:
         return {**cached["data"], "cached": True}
-    boats = fetch_biyori_race(identity)
-    missing = any(boat[k] is None for boat in boats for k in ("grade", "winRate", "motor", "st", "exTime", "f"))
+    try:
+        boats = fetch_biyori_race(identity)
+    except (ValueError, requests.RequestException):
+        boats = None
+    source = "ボートレース日和" if boats else "BOAT RACE公式"
+    if not boats or any(b[k] is None for b in boats for k in AUTO_FIELDS):
+        boats, used = official_fill(boats, identity)
+        if used and source != "BOAT RACE公式":
+            source += "＋BOAT RACE公式"
+    missing = any(b[k] is None for b in boats for k in AUTO_FIELDS)
     data = {"raceName": f"{identity['hiduke']} {VENUES[identity['place_no'] - 1]['name']} {identity['race_no']}R",
-            "boats": boats, "missing": missing, "source": "ボートレース日和"}
+            "boats": [{k: v for k, v in b.items() if k != "_player"} for b in boats],
+            "missing": missing, "source": source}
     if not missing:
-        if len(_FETCH_CACHE) >= 100:
-            _FETCH_CACHE.pop(next(iter(_FETCH_CACHE)))
-        _FETCH_CACHE[key] = {"ts": now, "data": data}
+        if len(_FETCH_CACHE) >= 200:
+            _FETCH_CACHE.pop(next(iter(_FETCH_CACHE)), None)
+        _FETCH_CACHE[key] = {"ts": time.time(), "data": data}
     return {**data, "cached": False}
 
 
