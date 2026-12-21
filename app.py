@@ -624,6 +624,12 @@ def api_today_predict():
         data = get_verified_race({"hiduke": schedule["day"], "place_no": int(code), "race_no": race})
     except (ValueError, requests.RequestException) as exc:
         return jsonify({"error": fetch_error(exc)}), 502
+    if payload.get("phase") == "pre":
+        if any(b[k] is None for b in data["boats"] for k in ROSTER_FIELDS):
+            return jsonify({"status": "waiting", "reason": "出走表の項目が未取得"})
+        env = {"venueType": venue["type"], "windDir": "calm", "windSpeed": 0, "waveHeight": 1}
+        prediction = score_boats(data["boats"], env, DEFAULT_WEIGHTS, pre_exhibition=True)
+        return jsonify({"status": "ready", "combos": prediction["combos"][:12]})
     if data["missing"]:
         roster_fields = ("grade", "winRate", "motor", "st", "f")
         missing = any(b[k] is None for b in data["boats"] for k in roster_fields)
@@ -840,6 +846,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <button id="allRaceBtn" type="button" class="px-3 py-2 rounded-lg bg-sky-700 text-white text-sm font-bold disabled:opacity-50">本日の全レース予想</button>
       <button id="retryRaceBtn" type="button" class="hidden px-3 py-2 rounded-lg border border-sky-300 text-sky-800 text-xs font-bold">未取得分だけ再確認</button>
       <p class="text-xs text-slate-600">開催場ごとに1〜12R。展示未取得は予想を出さず、取れた順に表示します。締切後の結果は参考用です。</p>
+      <div class="flex flex-wrap items-center gap-2">
+        <button id="allPreRaceBtn" type="button" class="px-3 py-2 rounded-lg bg-sky-700 text-white text-sm font-bold disabled:opacity-50">本日の展示前を一括予想</button>
+        <label class="text-xs font-bold text-sky-900">
+          一括展示前の点数
+          <select id="batchPrePointCount" class="border rounded px-2 py-1">
+            <option value="4">4点</option>
+            <option value="6">6点</option>
+            <option value="8">8点</option>
+            <option value="10">10点</option>
+            <option value="12" selected>12点</option>
+          </select>
+        </label>
+      </div>
+      <p class="text-xs text-slate-600">展示前の一括予想は展示タイムを使いません。点数は再取得せずに切り替えられます。</p>
       <p id="allRaceStatus" class="text-xs font-bold text-sky-900" role="status"></p>
       <div id="allRaceResults" class="space-y-2"></div>
     </section>
@@ -1433,13 +1453,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     });
 
     const allBtn = document.getElementById('allRaceBtn');
+    const preBatchBtn = document.getElementById('allPreRaceBtn');
+    const preBatchCount = document.getElementById('batchPrePointCount');
     const retryBtn = document.getElementById('retryRaceBtn');
     const allStatus = document.getElementById('allRaceStatus');
     const allResults = document.getElementById('allRaceResults');
     let batch = null;
     let batchRunning = false;
 
-    function prepareBatch(schedule) {
+    function batchPointCount(phase) {
+      const selected = Number(preBatchCount.value);
+      return phase === 'pre' ? ([4, 6, 8, 10, 12].includes(selected) ? selected : 12) : 6;
+    }
+
+    function drawBatchRow(row, phase) {
+      row.line.textContent = row.race + 'R：' + (row.status === 'ready'
+        ? row.combos.slice(0, batchPointCount(phase)).map(c => c.key + ' (' + c.prob + '%)').join('、')
+        : row.reason);
+    }
+
+    function prepareBatch(schedule, phase) {
       allResults.replaceChildren();
       const rows = [];
       for (const venue of schedule.venues) {
@@ -1457,13 +1490,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         allResults.appendChild(group);
       }
-      return { day: schedule.day, rows };
+      return { day: schedule.day, phase, rows };
     }
 
-    async function runBatch(retryOnly = false) {
+    async function runBatch(retryOnly = false, phase = "post") {
       if (batchRunning) return;
       batchRunning = true;
-      allBtn.disabled = retryBtn.disabled = true;
+      allBtn.disabled = preBatchBtn.disabled = retryBtn.disabled = true;
       retryBtn.classList.add('hidden');
       try {
         if (!retryOnly) {
@@ -1471,25 +1504,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           const res = await fetch('/api/today', { cache: 'no-store' });
           const data = await res.json();
           if (!res.ok) throw new Error(data.error);
-          batch = prepareBatch(data);
+          batch = prepareBatch(data, phase);
         }
         if (!batch) return;
         const queue = batch.rows.filter(row => row.status !== 'ready');
         const count = () => batch.rows.filter(row => row.status === 'ready').length;
         for (const [i, row] of queue.entries()) {
-          allStatus.textContent = batch.day + '：' + (i + 1) + '/' + queue.length + '件を確認中（予想 ' + count() + '/' + batch.rows.length + '件）';
+          allStatus.textContent = batch.day + (batch.phase === 'pre' ? ' 展示前：' : '：') + (i + 1) + '/' + queue.length + '件を確認中（予想 ' + count() + '/' + batch.rows.length + '件）';
           try {
             const res = await fetch('/api/today/predict', {
               method: 'POST', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ day: batch.day, venue: row.venue, race: row.race })
+              body: JSON.stringify({ day: batch.day, venue: row.venue, race: row.race,
+                ...(batch.phase === 'pre' ? { phase: 'pre' } : {}) })
             });
             const data = await res.json();
             if (res.status === 409) throw Object.assign(new Error(data.error), { dayChanged: true });
             if (!res.ok) throw new Error(data.error || '取得できませんでした');
             row.status = data.status;
-            row.line.textContent = row.race + 'R：' + (data.status === 'ready'
-              ? data.combos.map(c => c.key + ' (' + c.prob + '%)').join('、')
-              : data.reason);
+            row.combos = data.status === 'ready' ? data.combos : [];
+            row.reason = data.reason;
+            drawBatchRow(row, batch.phase);
           } catch (err) {
             if (err.dayChanged) throw err;
             row.status = 'error';
@@ -1498,17 +1532,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         const waiting = batch.rows.filter(row => row.status === 'waiting').length;
         const errors = batch.rows.filter(row => row.status === 'error').length;
-        allStatus.textContent = batch.day + '：予想 ' + count() + '/' + batch.rows.length + '件、データ不足 ' + waiting + '件、取得失敗 ' + errors + '件';
+        allStatus.textContent = batch.day + (batch.phase === 'pre' ? ' 展示前：予想 ' : '：予想 ') + count() + '/' + batch.rows.length + '件、データ不足 ' + waiting + '件、取得失敗 ' + errors + '件';
       } catch (err) {
         allStatus.textContent = err.message || '開催一覧を取得できませんでした。';
       } finally {
         batchRunning = false;
-        allBtn.disabled = retryBtn.disabled = false;
+        allBtn.disabled = preBatchBtn.disabled = retryBtn.disabled = false;
         if (batch?.rows.some(row => row.status !== 'ready')) retryBtn.classList.remove('hidden');
       }
     }
 
     allBtn.addEventListener('click', () => runBatch());
+    preBatchBtn.addEventListener('click', () => runBatch(false, 'pre'));
+    preBatchCount.addEventListener('change', () => {
+      if (batch?.phase === 'pre') {
+        batch.rows.filter(row => row.status === 'ready').forEach(row => drawBatchRow(row, 'pre'));
+      }
+    });
     retryBtn.addEventListener('click', () => runBatch(true));
 
     renderVenueGrid();
