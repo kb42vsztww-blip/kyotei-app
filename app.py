@@ -810,6 +810,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .vh-in { background: linear-gradient(180deg, #0284c7, #0369a1); color: #fff; }
     .vh-std { background: linear-gradient(180deg, #3b82f6, #2563eb); color: #fff; }
     .vh-rough { background: linear-gradient(180deg, #64748b, #475569); color: #fff; }
+    .venue-card.venue-no-meeting {
+      background: #1e293b;
+      border-color: #475569;
+      box-shadow: none;
+    }
+    .venue-no-meeting > div:first-child { background: #0f172a; color: #f8fafc; }
+    .venue-no-meeting > div:nth-child(2) > div { color: #e2e8f0; }
+    .venue-no-meeting > div:nth-child(2) > div:nth-child(2) { background: #334155; }
+    .venue-no-meeting [data-meet] { color: #fff; }
     .no-scrollbar::-webkit-scrollbar { display: none; }
     .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
   </style>
@@ -1044,9 +1053,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function updateVenueBadges() {
+      const known = venueDay?.day === jstDate();
       document.getElementById('venueGrid').querySelectorAll('[data-meet]').forEach(el => {
-        const known = venueDay?.day === jstDate();
-        el.textContent = !known ? '開催未確認' : venueDay.codes.has(el.dataset.meet) ? '開催あり' : '開催なし';
+        const notHeld = known && !venueDay.codes.has(el.dataset.meet);
+        el.textContent = !known ? '開催未確認' : notHeld ? '開催なし' : '開催あり';
+        el.closest('.venue-card')?.classList.toggle('venue-no-meeting', notHeld);
       });
     }
 
