@@ -1127,6 +1127,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div class="pt-2 border-t border-slate-100">
         <div class="text-[11px] font-bold text-slate-500 mb-1.5" id="combosCaption">おすすめ3連単（上位6点）</div>
         <div id="combosOutput" class="grid grid-cols-2 gap-2"></div>
+        <div id="tripleOutput" class="mt-3 text-xs text-slate-700"></div>
       </div>
     </section>
   </main>
@@ -1171,6 +1172,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById('combosCaption').textContent = '';
       document.getElementById('rankingOutput').textContent = '';
       document.getElementById('combosOutput').textContent = '';
+      document.getElementById('tripleOutput').textContent = '';
     }
 
     function invalidateRaceRequests() {
@@ -1521,6 +1523,85 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return topCombos;
     }
 
+    function mergeTripleSets(appKeys, miyukiKeys, omegaKeys) {
+      const order = [];
+      const src = new Map();
+      const add = (keys, name) => {
+        for (const k of keys) {
+          if (!src.has(k)) { src.set(k, new Set()); order.push(k); }
+          src.get(k).add(name);
+        }
+      };
+      add(appKeys, 'アプリ'); add(miyukiKeys, 'MIYUKI'); add(omegaKeys, 'Ω');
+      const groups = [
+        ['アプリ＋MIYUKI＋Ω', ['アプリ', 'MIYUKI', 'Ω']],
+        ['アプリ＋MIYUKI', ['アプリ', 'MIYUKI']],
+        ['アプリ＋Ω', ['アプリ', 'Ω']],
+        ['MIYUKI＋Ω', ['MIYUKI', 'Ω']],
+        ['アプリのみ', ['アプリ']],
+        ['MIYUKIのみ', ['MIYUKI']],
+        ['Ωのみ', ['Ω']],
+      ].map(([label, names]) => ({
+        label,
+        keys: order.filter(k => {
+          const s = src.get(k);
+          return s.size === names.length && names.every(n => s.has(n));
+        }),
+      })).filter(g => g.keys.length);
+      return { total: order.length, groups };
+    }
+
+    let tripleDay = null;
+    let tripleMap = new Map();
+
+    async function drawTriple(identity, combos) {
+      const box = document.getElementById('tripleOutput');
+      if (!box) return;
+      box.replaceChildren();
+      if (!identity?.day || !identity?.venue) return;
+      if (tripleDay !== identity.day) {
+        tripleDay = identity.day;
+        tripleMap = new Map();
+        const iso = identity.day.slice(0, 4) + '-' + identity.day.slice(4, 6) + '-' + identity.day.slice(6, 8);
+        try {
+          const res = await fetch('/api/imported?date=' + iso, { cache: 'no-store' });
+          if (res.ok) {
+            const data = await res.json();
+            for (const r of data.omega?.races || []) {
+              const k = r.jcd + '-' + r.raceNo;
+              tripleMap.set(k, { ...(tripleMap.get(k) || {}), omega: r });
+            }
+            for (const r of data.miyuki?.races || []) {
+              const k = r.jcd + '-' + r.raceNo;
+              tripleMap.set(k, { ...(tripleMap.get(k) || {}), miyuki: r });
+            }
+          }
+        } catch {}
+      }
+      const entry = tripleMap.get(identity.venue + '-' + identity.race);
+      const head = document.createElement('div');
+      head.className = 'font-bold text-slate-800';
+      if (!entry?.omega && !entry?.miyuki) {
+        head.textContent = 'トリプル合体（アプリ＋MIYUKI＋Ω）：データ待ち';
+        box.appendChild(head);
+        return;
+      }
+      const merged = mergeTripleSets(combos.map(c => c.key), entry.miyuki?.tickets || [],
+        [...(entry.omega?.main || []), ...(entry.omega?.osae || [])]);
+      head.textContent = 'トリプル合体（アプリ＋MIYUKI＋Ω） ' + merged.total + '点';
+      box.appendChild(head);
+      for (const g of merged.groups) {
+        const d = document.createElement('div');
+        d.textContent = g.label + '（' + g.keys.length + '点）：' + g.keys.join('、');
+        box.appendChild(d);
+      }
+      if (!entry.omega) {
+        const d = document.createElement('div');
+        d.textContent = 'Ωは展示後が出たら入ります';
+        box.appendChild(d);
+      }
+    }
+
     async function runPredict(saveIdentity = null) {
       const id = ++predictAttempt;
       const phase = activePredictionPhase();
@@ -1574,6 +1655,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       `).join('');
       individualResult = { id, phase, combos: data.combos };
       const topCombos = drawIndividualCombos(data.combos, phase);
+      if (preExhibition && saveIdentity) void drawTriple(saveIdentity, data.combos);
       if (saveIdentity && (!preExhibition || !completeExhibition)) {
         void rememberFirstPrediction(saveIdentity, phase, topCombos, () => id === predictAttempt);
       }
@@ -1708,26 +1790,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       row.comboLine.replaceChildren();
       if (batch?.phase !== 'pre' || row.status !== 'ready') return;
       const entry = importedMap.get(row.venue + '-' + row.race);
-      if (!entry?.omega) return;
-      const appKeys = row.combos.map(c => c.key);
-      const omegaKeys = [...(entry.omega.main || []), ...(entry.omega.osae || [])];
-      const appSet = new Set(appKeys);
-      const omegaSet = new Set(omegaKeys);
-      const both = appKeys.filter(k => omegaSet.has(k));
-      const appOnly = appKeys.filter(k => !omegaSet.has(k));
-      const omegaOnly = omegaKeys.filter(k => !appSet.has(k));
+      if (!entry?.omega && !entry?.miyuki) return;
+      const merged = mergeTripleSets(row.combos.map(c => c.key), entry.miyuki?.tickets || [],
+        [...(entry.omega?.main || []), ...(entry.omega?.osae || [])]);
       const head = document.createElement('div');
       head.className = 'font-bold';
-      head.textContent = '合体（アプリ展示前＋Ω展示後） ' + (both.length + appOnly.length + omegaOnly.length) + '点';
+      head.textContent = 'トリプル合体（アプリ＋MIYUKI＋Ω） ' + merged.total + '点';
       row.comboLine.appendChild(head);
-      const mk = (label, keys) => {
+      for (const g of merged.groups) {
         const d = document.createElement('div');
-        d.textContent = label + '（' + keys.length + '点）：' + (keys.join('、') || 'なし');
-        return d;
-      };
-      row.comboLine.append(mk('重なり（両方）', both), mk('アプリのみ', appOnly), mk('Ωのみ', omegaOnly));
-      if (entry.miyuki?.tickets?.length) {
-        row.comboLine.append(mk('MIYUKI', entry.miyuki.tickets));
+        d.textContent = g.label + '（' + g.keys.length + '点）：' + g.keys.join('、');
+        row.comboLine.appendChild(d);
+      }
+      if (!entry.omega) {
+        const d = document.createElement('div');
+        d.textContent = 'Ωは展示後が出たら入ります';
+        row.comboLine.appendChild(d);
       }
     }
 
