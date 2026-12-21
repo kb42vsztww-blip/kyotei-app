@@ -1528,27 +1528,50 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const src = new Map();
       const add = (keys, name) => {
         for (const k of keys) {
-          if (!src.has(k)) { src.set(k, new Set()); order.push(k); }
-          src.get(k).add(name);
+          if (!src.has(k)) { src.set(k, []); order.push(k); }
+          if (!src.get(k).includes(name)) src.get(k).push(name);
         }
       };
       add(appKeys, 'アプリ'); add(miyukiKeys, 'MIYUKI'); add(omegaKeys, 'Ω');
-      const groups = [
-        ['アプリ＋MIYUKI＋Ω', ['アプリ', 'MIYUKI', 'Ω']],
-        ['アプリ＋MIYUKI', ['アプリ', 'MIYUKI']],
-        ['アプリ＋Ω', ['アプリ', 'Ω']],
-        ['MIYUKI＋Ω', ['MIYUKI', 'Ω']],
-        ['アプリのみ', ['アプリ']],
-        ['MIYUKIのみ', ['MIYUKI']],
-        ['Ωのみ', ['Ω']],
-      ].map(([label, names]) => ({
-        label,
-        keys: order.filter(k => {
-          const s = src.get(k);
-          return s.size === names.length && names.every(n => s.has(n));
-        }),
-      })).filter(g => g.keys.length);
-      return { total: order.length, groups };
+      const entries = order.map(k => ({ key: k, srcs: src.get(k) }));
+      entries.sort((a, b) => b.srcs.length - a.srcs.length);
+      return { total: order.length, entries };
+    }
+
+    function tripleChip(key, srcs) {
+      const chip = document.createElement('span');
+      const n = srcs.length;
+      chip.style.cssText = 'display:inline-flex;flex-direction:column;align-items:center;padding:2px 7px;border-radius:8px;border:1px solid;font-weight:700;line-height:1.25;' +
+        (n >= 3 ? 'background:#fee2e2;border-color:#f87171;color:#991b1b;'
+          : n === 2 ? 'background:#dbeafe;border-color:#60a5fa;color:#1e40af;'
+          : 'background:#f8fafc;border-color:#cbd5e1;color:#334155;');
+      const k = document.createElement('span');
+      k.textContent = key;
+      const s = document.createElement('span');
+      s.style.cssText = 'font-size:9px;font-weight:600;opacity:0.75;';
+      s.textContent = srcs.map(x => x === 'アプリ' ? 'ア' : x === 'MIYUKI' ? 'M' : 'Ω').join('·');
+      chip.append(k, s);
+      return chip;
+    }
+
+    function fillTripleBox(box, merged, omegaMissing) {
+      const head = document.createElement('div');
+      head.className = 'font-bold text-slate-800';
+      head.textContent = 'トリプル合体（アプリ＋MIYUKI＋Ω） ' + merged.total + '点';
+      box.appendChild(head);
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'display:flex;flex-wrap:wrap;gap:4px;margin-top:4px;';
+      for (const e of merged.entries) wrap.appendChild(tripleChip(e.key, e.srcs));
+      box.appendChild(wrap);
+      const legend = document.createElement('div');
+      legend.style.cssText = 'font-size:10px;color:#64748b;margin-top:4px;';
+      legend.textContent = '色：赤=3つ重なり、青=2つ、グレー=1つ';
+      box.appendChild(legend);
+      if (omegaMissing) {
+        const d = document.createElement('div');
+        d.textContent = 'Ωは展示後が出たら入ります';
+        box.appendChild(d);
+      }
     }
 
     let tripleDay = null;
@@ -1588,18 +1611,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       const merged = mergeTripleSets(combos.map(c => c.key), entry.miyuki?.tickets || [],
         [...(entry.omega?.main || []), ...(entry.omega?.osae || [])]);
-      head.textContent = 'トリプル合体（アプリ＋MIYUKI＋Ω） ' + merged.total + '点';
-      box.appendChild(head);
-      for (const g of merged.groups) {
-        const d = document.createElement('div');
-        d.textContent = g.label + '（' + g.keys.length + '点）：' + g.keys.join('、');
-        box.appendChild(d);
-      }
-      if (!entry.omega) {
-        const d = document.createElement('div');
-        d.textContent = 'Ωは展示後が出たら入ります';
-        box.appendChild(d);
-      }
+      fillTripleBox(box, merged, !entry.omega);
     }
 
     async function runPredict(saveIdentity = null) {
@@ -1793,20 +1805,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!entry?.omega && !entry?.miyuki) return;
       const merged = mergeTripleSets(row.combos.map(c => c.key), entry.miyuki?.tickets || [],
         [...(entry.omega?.main || []), ...(entry.omega?.osae || [])]);
-      const head = document.createElement('div');
-      head.className = 'font-bold';
-      head.textContent = 'トリプル合体（アプリ＋MIYUKI＋Ω） ' + merged.total + '点';
-      row.comboLine.appendChild(head);
-      for (const g of merged.groups) {
-        const d = document.createElement('div');
-        d.textContent = g.label + '（' + g.keys.length + '点）：' + g.keys.join('、');
-        row.comboLine.appendChild(d);
-      }
-      if (!entry.omega) {
-        const d = document.createElement('div');
-        d.textContent = 'Ωは展示後が出たら入ります';
-        row.comboLine.appendChild(d);
-      }
+      fillTripleBox(row.comboLine, merged, !entry.omega);
     }
 
     function drawBatchRow(row, phase) {
