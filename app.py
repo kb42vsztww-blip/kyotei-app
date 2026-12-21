@@ -948,10 +948,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <h2 class="text-sm font-extrabold">3. 予想結果</h2>
         <span id="styleBadge" class="text-xs font-bold px-2.5 py-1 rounded-full bg-slate-900 text-white">--</span>
       </div>
-      <label id="prePointControl" class="text-xs font-bold flex items-center gap-2">
+      <div class="flex gap-2" role="group" aria-label="予想の切替">
+        <button id="phasePre" type="button" aria-pressed="true" class="px-3 py-2 rounded-lg border border-sky-700 text-xs font-bold aria-pressed:bg-sky-700 aria-pressed:text-white">展示前</button>
+        <button id="phasePost" type="button" aria-pressed="false" class="px-3 py-2 rounded-lg border border-sky-700 text-xs font-bold aria-pressed:bg-sky-700 aria-pressed:text-white">展示後</button>
+      </div>
+      <label id="prePointControl" class="text-xs font-bold items-center gap-2">
         展示前の点数
         <select id="prePointCount" class="border rounded px-2 py-1" aria-label="展示前の点数">
-          <option value="6">6点</option><option value="8">8点</option><option value="10">10点</option><option value="12">12点</option>
+          <option value="4">4点</option><option value="6">6点</option><option value="8">8点</option><option value="10">10点</option><option value="12" selected>12点</option>
         </select>
       </label>
       <p id="predictionSaveStatus" class="text-xs text-slate-600" aria-live="polite"></p>
@@ -968,6 +972,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let selectedVenue = VENUES[0];
     let selectedRace = 1;
     let selectedDate = null;
+    let predictionPhase = null;
+    let individualResult = null;
     let venueDay = null;
     let venueListRequest = null;
     const scheduledTimes = new Map();
@@ -985,8 +991,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }));
     }
 
+    function activePredictionPhase() {
+      return predictionPhase ?? (boats.length === 6 && boats.every(b => b.exTime != null) ? 'post' : 'pre');
+    }
+
+    function drawPredictionPhase(phase) {
+      document.getElementById('phasePre').setAttribute('aria-pressed', String(phase === 'pre'));
+      document.getElementById('phasePost').setAttribute('aria-pressed', String(phase === 'post'));
+      document.getElementById('prePointControl').hidden = phase !== 'pre';
+    }
+
     function clearPrediction(label) {
+      individualResult = null;
       document.getElementById('styleBadge').textContent = label;
+      document.getElementById('combosCaption').textContent = '';
       document.getElementById('rankingOutput').textContent = '';
       document.getElementById('combosOutput').textContent = '';
     }
@@ -1004,6 +1022,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       selectedDate = null;
       updateHeader();
       boats = emptyBoats();
+      predictionPhase = null;
+      drawPredictionPhase(activePredictionPhase());
       document.getElementById('raceUrlInput').value = '';
       document.getElementById('pasteText').value = '';
       const status = document.getElementById('fetchStatus');
@@ -1321,10 +1341,32 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       });
     }
 
+    function drawIndividualCombos(combos, phase) {
+      const selected = Number(document.getElementById('prePointCount').value);
+      const count = phase === 'pre' ? ([4, 6, 8, 10, 12].includes(selected) ? selected : 12) : 6;
+      const topCombos = combos.slice(0, count);
+      document.getElementById('combosCaption').textContent = 'おすすめ3連単（上位' + count + '点）';
+      document.getElementById('combosOutput').innerHTML = topCombos.map(c => `
+        <div class="flex items-center justify-between px-3 py-2 rounded-lg border border-slate-200 bg-white text-xs font-bold">
+          <span>${c.key}</span>
+          <span class="text-sky-700">${c.prob}%</span>
+        </div>
+      `).join('');
+      return topCombos;
+    }
+
     async function runPredict(saveIdentity = null) {
       const id = ++predictAttempt;
+      const phase = activePredictionPhase();
+      const preExhibition = phase === 'pre';
+      const completeExhibition = boats.length === 6 && boats.every(b => b.exTime != null);
+      drawPredictionPhase(phase);
       if (boats.length !== 6 || boats.some(b => ['grade','winRate','motor','st','f'].some(k => b[k] == null))) {
         clearPrediction('未取得の項目があります');
+        return;
+      }
+      if (!preExhibition && !completeExhibition) {
+        clearPrediction('展示タイムが未取得です');
         return;
       }
       const env = {
@@ -1333,7 +1375,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         windSpeed: Number(document.getElementById('windSpeed').value) || 0,
         waveHeight: 1
       };
-      const preExhibition = boats.some(b => b.exTime == null);
       let data;
       try {
         const res = await fetch(preExhibition ? '/api/race/predict-pre' : '/api/predict', {
@@ -1348,7 +1389,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         return;
       }
       if (id !== predictAttempt) return;
-      document.getElementById('styleBadge').textContent = preExhibition ? '展示前予想（展示タイム不使用）' : data.likelyStyle;
+      document.getElementById('styleBadge').textContent = preExhibition ? '展示前予想（展示タイム不使用）' : '展示後｜' + data.likelyStyle;
       document.getElementById('rankingOutput').innerHTML = data.ranked.map(b => `
         <div class="flex items-center justify-between p-2 rounded-xl border border-slate-100 bg-slate-50">
           <div class="flex items-center gap-2">
@@ -1365,16 +1406,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </div>
         </div>
       `).join('');
-      const count = preExhibition ? Number(document.getElementById('prePointCount').value) || 6 : 6;
-      const topCombos = data.combos.slice(0, count);
-      document.getElementById('combosCaption').textContent = 'おすすめ3連単（上位' + count + '点）';
-      document.getElementById('combosOutput').innerHTML = topCombos.map(c => `
-        <div class="flex items-center justify-between px-3 py-2 rounded-lg border border-slate-200 bg-white text-xs font-bold">
-          <span>${c.key}</span>
-          <span class="text-sky-700">${c.prob}%</span>
-        </div>
-      `).join('');
-      if (saveIdentity) void rememberFirstPrediction(saveIdentity, preExhibition ? 'pre' : 'post', topCombos, () => id === predictAttempt);
+      individualResult = { id, phase, combos: data.combos };
+      const topCombos = drawIndividualCombos(data.combos, phase);
+      if (saveIdentity && (!preExhibition || !completeExhibition)) {
+        void rememberFirstPrediction(saveIdentity, phase, topCombos, () => id === predictAttempt);
+      }
     }
 
     document.getElementById('backBtn').addEventListener('click', showVenues);
@@ -1448,8 +1484,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     document.getElementById('predictBtn').addEventListener('click', () => runPredict());
 
+    function switchPredictionPhase(phase) {
+      if (phase === activePredictionPhase()) return;
+      predictionPhase = phase;
+      historyStatus.textContent = '';
+      clearPrediction('確認中…');
+      return runPredict();
+    }
+
+    document.getElementById('phasePre').addEventListener('click', () => switchPredictionPhase('pre'));
+    document.getElementById('phasePost').addEventListener('click', () => switchPredictionPhase('post'));
     document.getElementById('prePointCount').addEventListener('change', () => {
-      if (boats.some(b => b.exTime == null)) void runPredict();
+      const result = individualResult;
+      if (activePredictionPhase() === 'pre' && result?.phase === 'pre' && result.id === predictAttempt) {
+        drawIndividualCombos(result.combos, 'pre');
+      }
     });
 
     const allBtn = document.getElementById('allRaceBtn');
