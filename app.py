@@ -503,7 +503,7 @@ def official_html(page, identity):
         if delay > 0:
             time.sleep(delay)
         _official_next = time.monotonic() + 1
-        response = requests.get(OFFICIAL_BASE + page, params=query, timeout=(3, 4), allow_redirects=False)
+        response = requests.get(OFFICIAL_BASE + page, params=query, timeout=(5, 20), allow_redirects=False)
         if response.status_code in (403, 429, 503):
             _official_next = time.monotonic() + 60
         response.raise_for_status()
