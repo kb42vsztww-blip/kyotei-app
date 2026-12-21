@@ -1,5 +1,6 @@
 import json
 import math
+import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
@@ -17,6 +18,41 @@ app = Flask(__name__)
 _FETCH_CACHE: Dict[tuple, Dict[str, Any]] = {}
 CACHE_TTL_SECONDS = 300
 REQUEST_TIMEOUT = 10
+
+# 閲覧キー（VIEW_KEY）と送り込みキー（PUSH_KEY）は環境変数から読む。
+# コード内には書かない。VIEW_KEY 未設定なら閲覧は今まで通り鍵なし。
+# PUSH_KEY 未設定なら送り込み口は常に閉じる。
+VIEW_KEY = os.environ.get("VIEW_KEY", "")
+PUSH_KEY = os.environ.get("PUSH_KEY", "")
+
+KEY_REQUIRED_HTML = """<!DOCTYPE html>
+<html lang="ja">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>競艇予想ラボ Cloud</title></head>
+<body style="font-family:sans-serif;text-align:center;padding:3rem 1rem;">
+<h1 style="font-size:1.1rem;">合言葉が必要です</h1>
+<p style="font-size:0.85rem;color:#475569;">合言葉入りのURLから開いてください。</p>
+</body></html>
+"""
+
+
+def view_key_ok() -> bool:
+    if not VIEW_KEY:
+        return True
+    if "key" in request.args:
+        return request.args.get("key") == VIEW_KEY
+    return request.cookies.get("kyotei_view_key") == VIEW_KEY
+
+
+@app.before_request
+def enforce_view_key():
+    if request.path in ("/health", "/api/push"):
+        return None
+    if view_key_ok():
+        return None
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "合言葉が必要です"}), 401
+    return KEY_REQUIRED_HTML, 401
 
 GRADE_BONUS = {"A1": 1.0, "A2": 0.72, "B1": 0.42, "B2": 0.15}
 DEFAULT_WEIGHTS = {"course": 30, "winRate": 25, "motor": 18, "exTime": 15, "st": 12}
@@ -274,7 +310,10 @@ def parse_boats_from_text(text: str) -> List[Dict[str, Any]]:
 
 @app.route("/")
 def index():
-    return render_template_string(HTML_TEMPLATE, venues=VENUES)
+    resp = app.make_response(render_template_string(HTML_TEMPLATE, venues=VENUES))
+    if VIEW_KEY and request.args.get("key") == VIEW_KEY:
+        resp.set_cookie("kyotei_view_key", VIEW_KEY, max_age=30 * 24 * 3600, httponly=True)
+    return resp
 
 
 @app.route("/api/venues")
@@ -772,6 +811,122 @@ def api_parse():
 @app.route("/health")
 def health():
     return jsonify({"status": "ok"})
+
+
+# 送り込まれた予想（Ω展示後・MIYUKI）の保存。app.py と同じフォルダの
+# imported_data.json に {date: {kind: [races...]}} で持つ。
+# 同じ date+kind の再送は、その日のその種別を丸ごと置き換える。
+IMPORTED_DATA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "imported_data.json")
+_IMPORT_LOCK = Lock()
+_TICKET_RE = re.compile(r"^([1-6])-([1-6])-([1-6])$")
+
+
+def clean_tickets(values) -> List[str]:
+    cleaned: List[str] = []
+    if not isinstance(values, list):
+        return cleaned
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        m = _TICKET_RE.fullmatch(value.strip())
+        if not m:
+            continue
+        a, b, c = m.groups()
+        if len({a, b, c}) != 3:
+            continue
+        key = f"{a}-{b}-{c}"
+        if key not in cleaned:
+            cleaned.append(key)
+    return cleaned
+
+
+def clean_import_races(kind: str, races) -> List[Dict[str, Any]]:
+    cleaned: List[Dict[str, Any]] = []
+    if not isinstance(races, list):
+        return cleaned
+    for race in races:
+        if not isinstance(race, dict):
+            continue
+        jcd = race.get("jcd")
+        race_no = race.get("raceNo")
+        if not isinstance(jcd, str) or not re.fullmatch(r"(?:0[1-9]|1[0-9]|2[0-4])", jcd):
+            continue
+        if type(race_no) is not int or not 1 <= race_no <= 12:
+            continue
+        if kind == "omega":
+            entry: Dict[str, Any] = {
+                "jcd": jcd,
+                "raceNo": race_no,
+                "main": clean_tickets(race.get("main")),
+                "osae": clean_tickets(race.get("osae")),
+            }
+            deadline = race.get("deadline")
+            if isinstance(deadline, str) and re.fullmatch(r"(?:[01]?[0-9]|2[0-3]):[0-5][0-9]", deadline):
+                entry["deadline"] = deadline
+        else:
+            entry = {"jcd": jcd, "raceNo": race_no, "tickets": clean_tickets(race.get("tickets"))}
+        cleaned.append(entry)
+    return cleaned
+
+
+def load_imported() -> Dict[str, Any]:
+    try:
+        with open(IMPORTED_DATA_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_imported(data: Dict[str, Any]) -> None:
+    tmp_path = IMPORTED_DATA_PATH + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False)
+    os.replace(tmp_path, IMPORTED_DATA_PATH)
+
+
+@app.post("/api/push")
+def api_push():
+    if not PUSH_KEY or request.headers.get("X-Push-Key") != PUSH_KEY:
+        return jsonify({"error": "送り込みキーが違います"}), 401
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "データ形式を確認してください"}), 400
+    day = payload.get("date")
+    kind = payload.get("kind")
+    if not isinstance(day, str) or not re.fullmatch(r"20[0-9]{2}-[0-9]{2}-[0-9]{2}", day) or kind not in ("omega", "miyuki"):
+        return jsonify({"error": "日付と種別を確認してください"}), 400
+    try:
+        datetime.strptime(day, "%Y-%m-%d")
+    except ValueError:
+        return jsonify({"error": "日付を確認してください"}), 400
+    races = clean_import_races(kind, payload.get("races"))
+    with _IMPORT_LOCK:
+        data = load_imported()
+        day_entry = data.get(day)
+        if not isinstance(day_entry, dict):
+            day_entry = {}
+        day_entry[kind] = races
+        data[day] = day_entry
+        save_imported(data)
+    return jsonify({"status": "ok", "date": day, "kind": kind, "races": len(races)})
+
+
+@app.get("/api/imported")
+def api_imported():
+    day = request.args.get("date", "")
+    if not re.fullmatch(r"20[0-9]{2}-[0-9]{2}-[0-9]{2}", day):
+        return jsonify({"error": "日付を確認してください"}), 400
+    day_entry = load_imported().get(day)
+    if not isinstance(day_entry, dict):
+        day_entry = {}
+    omega = day_entry.get("omega")
+    miyuki = day_entry.get("miyuki")
+    return jsonify({
+        "date": day,
+        "omega": {"races": omega if isinstance(omega, list) else []},
+        "miyuki": {"races": miyuki if isinstance(miyuki, list) else []},
+    })
 
 
 HTML_TEMPLATE = r"""<!DOCTYPE html>
@@ -1526,10 +1681,61 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return phase === 'pre' ? ([4, 6, 8, 10, 12].includes(selected) ? selected : 12) : 6;
     }
 
+    let importedMap = new Map();
+
+    async function loadImported(dayKey) {
+      const iso = dayKey.slice(0, 4) + '-' + dayKey.slice(4, 6) + '-' + dayKey.slice(6, 8);
+      try {
+        const res = await fetch('/api/imported?date=' + iso, { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        const map = new Map();
+        for (const r of data.omega?.races || []) {
+          const k = r.jcd + '-' + r.raceNo;
+          map.set(k, { ...(map.get(k) || {}), omega: r });
+        }
+        for (const r of data.miyuki?.races || []) {
+          const k = r.jcd + '-' + r.raceNo;
+          map.set(k, { ...(map.get(k) || {}), miyuki: r });
+        }
+        importedMap = map;
+        if (batch) batch.rows.forEach(row => drawCombined(row));
+      } catch {}
+    }
+
+    function drawCombined(row) {
+      if (!row.comboLine) return;
+      row.comboLine.replaceChildren();
+      if (batch?.phase !== 'pre' || row.status !== 'ready') return;
+      const entry = importedMap.get(row.venue + '-' + row.race);
+      if (!entry?.omega) return;
+      const appKeys = row.combos.map(c => c.key);
+      const omegaKeys = [...(entry.omega.main || []), ...(entry.omega.osae || [])];
+      const appSet = new Set(appKeys);
+      const omegaSet = new Set(omegaKeys);
+      const both = appKeys.filter(k => omegaSet.has(k));
+      const appOnly = appKeys.filter(k => !omegaSet.has(k));
+      const omegaOnly = omegaKeys.filter(k => !appSet.has(k));
+      const head = document.createElement('div');
+      head.className = 'font-bold';
+      head.textContent = '合体（アプリ展示前＋Ω展示後） ' + (both.length + appOnly.length + omegaOnly.length) + '点';
+      row.comboLine.appendChild(head);
+      const mk = (label, keys) => {
+        const d = document.createElement('div');
+        d.textContent = label + '（' + keys.length + '点）：' + (keys.join('、') || 'なし');
+        return d;
+      };
+      row.comboLine.append(mk('重なり（両方）', both), mk('アプリのみ', appOnly), mk('Ωのみ', omegaOnly));
+      if (entry.miyuki?.tickets?.length) {
+        row.comboLine.append(mk('MIYUKI', entry.miyuki.tickets));
+      }
+    }
+
     function drawBatchRow(row, phase) {
       row.line.textContent = row.race + 'R：' + (row.status === 'ready'
         ? row.combos.slice(0, batchPointCount(phase)).map(c => c.key + ' (' + c.prob + '%)').join('、')
         : row.reason);
+      drawCombined(row);
     }
 
     function prepareBatch(schedule, phase) {
@@ -1546,7 +1752,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           line.className = 'py-1 border-t border-slate-100';
           line.textContent = race + 'R：確認待ち';
           group.appendChild(line);
-          rows.push({ venue: venue.code, race, status: 'pending', line });
+          const comboLine = document.createElement('div');
+          comboLine.className = 'py-1 pl-2 text-[11px] text-slate-700';
+          group.appendChild(comboLine);
+          rows.push({ venue: venue.code, race, status: 'pending', line, comboLine });
         }
         allResults.appendChild(group);
       }
@@ -1567,6 +1776,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           batch = prepareBatch(data, phase);
         }
         if (!batch) return;
+        await loadImported(batch.day);
         const queue = batch.rows.filter(row => row.status !== 'ready');
         const count = () => batch.rows.filter(row => row.status === 'ready').length;
         for (const [i, row] of queue.entries()) {
@@ -1613,6 +1823,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     renderVenueGrid();
     void loadVenueDay();
+    void loadImported(jstDate());
   </script>
 </body>
 </html>
