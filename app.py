@@ -586,7 +586,7 @@ def official_fill(boats, identity):
                     if a[k] is None and b[k] is not None:
                         a[k], used = b[k], True
     if not boats:
-        raise ValueError("競艇日和・BOAT RACE公式から出走表を確認できませんでした。")
+        raise ValueError("BOAT RACE公式・競艇日和から出走表を確認できませんでした。")
     if any(b["exTime"] is None for b in boats) and not any(b[k] is None for b in boats for k in ROSTER_FIELDS):
         try:
             official = official_get("beforeinfo", identity)
@@ -599,6 +599,28 @@ def official_fill(boats, identity):
     return boats, used
 
 
+def biyori_fill(boats, identity):
+    try:
+        biyori = fetch_biyori_race(identity)
+    except (ValueError, requests.RequestException):
+        biyori = None
+    if not biyori:
+        return boats, False
+    if not boats:
+        return biyori, True
+    if not all(a["_player"] == b["_player"] for a, b in zip(boats, biyori)):
+        return boats, False
+    boats = [dict(boat) for boat in boats]
+    used = False
+    for a, b in zip(boats, biyori):
+        if not a.get("racerName") and b.get("racerName"):
+            a["racerName"] = b["racerName"]
+        for k in AUTO_FIELDS:
+            if a.get(k) is None and b.get(k) is not None:
+                a[k], used = b[k], True
+    return boats, used
+
+
 def get_verified_race(identity):
     key = tuple(identity[k] for k in ("hiduke", "place_no", "race_no"))
     now = time.time()
@@ -606,14 +628,16 @@ def get_verified_race(identity):
     if cached and now - cached["ts"] < CACHE_TTL_SECONDS:
         return {**cached["data"], "cached": True}
     try:
-        boats = fetch_biyori_race(identity)
-    except (ValueError, requests.RequestException):
+        boats, _official_used = official_fill(None, identity)
+    except ValueError:
         boats = None
-    source = "ボートレース日和" if boats else "BOAT RACE公式"
+    source = "BOAT RACE公式" if boats else "ボートレース日和"
     if not boats or any(b[k] is None for b in boats for k in AUTO_FIELDS):
-        boats, used = official_fill(boats, identity)
-        if used and source != "BOAT RACE公式":
-            source += "＋BOAT RACE公式"
+        boats, used = biyori_fill(boats, identity)
+        if used and source != "ボートレース日和":
+            source += "＋ボートレース日和"
+    if not boats:
+        raise ValueError("BOAT RACE公式・競艇日和から出走表を確認できませんでした。")
     missing = any(b[k] is None for b in boats for k in AUTO_FIELDS)
     data = {"raceName": f"{identity['hiduke']} {VENUES[identity['place_no'] - 1]['name']} {identity['race_no']}R",
             "boats": [{k: v for k, v in b.items() if k != "_player"} for b in boats],
@@ -627,11 +651,11 @@ def get_verified_race(identity):
 
 def fetch_error(exc):
     if isinstance(exc, requests.Timeout):
-        return "競艇日和の応答が時間内に届かず、出走表は未取得です。"
+        return "取得元の応答が時間内に届かず、出走表は未取得です。"
     if isinstance(exc, requests.RequestException):
-        return "競艇日和に接続できず、出走表は未取得です。"
+        return "取得元に接続できず、出走表は未取得です。"
     message = str(exc)
-    return message if any("\u3000" <= c <= "\u9fff" for c in message) else "競艇日和の出走表を確認できず、未取得です。"
+    return message if any("\u3000" <= c <= "\u9fff" for c in message) else "出走表を確認できず、未取得です。"
 
 
 @app.get("/api/today")
