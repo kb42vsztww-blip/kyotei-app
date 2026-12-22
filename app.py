@@ -518,6 +518,30 @@ ROSTER_FIELDS = ("grade", "winRate", "motor", "st", "f")
 AUTO_FIELDS = ROSTER_FIELDS + ("exTime",)
 _OFFICIAL_LOCK = Lock()
 _official_next = 0.0
+# Official deadlines are shared across browser tabs; all requests still obey the
+# existing upstream pacing and retry rules.
+_DEADLINE_CACHE = {}
+_DEADLINE_LOCK = Lock()
+_DEADLINE_INFLIGHT = [Lock() for _ in range(24)]
+_DEADLINE_TTL_SECONDS = 180
+
+
+def cached_deadlines(day, code):
+    entry = _DEADLINE_CACHE.get((day, code))
+    return entry[1] if entry and time.monotonic() - entry[0] < _DEADLINE_TTL_SECONDS else None
+
+
+def remember_deadlines(html, identity):
+    day, code = identity['hiduke'], f"{identity['place_no']:02d}"
+    try:
+        times = parse_deadlines(html, day, int(code))
+    except (ValueError, requests.RequestException):
+        return None
+    if times:
+        if len(_DEADLINE_CACHE) >= 48 and (day, code) not in _DEADLINE_CACHE:
+            _DEADLINE_CACHE.pop(next(iter(_DEADLINE_CACHE)), None)
+        _DEADLINE_CACHE[(day, code)] = (time.monotonic(), times)
+    return times
 
 
 def official_html(page, identity):
@@ -540,7 +564,13 @@ def official_html(page, identity):
 
 
 def official_get(page, identity):
-    return parse_official(official_html(page, identity), page, identity)
+    html = official_html(page, identity)
+    # The race page already has all twelve deadlines. Reuse the verified table
+    # instead of fetching the same venue again just to display its schedule.
+    if page == "racelist":
+        with _DEADLINE_LOCK:
+            remember_deadlines(html, identity)
+    return parse_official(html, page, identity)
 
 
 def parse_official(html, page, identity):
@@ -753,8 +783,6 @@ def api_today_predict():
     return jsonify({"status": "ready", "combos": prediction["combos"][:6]})
 
 
-_DEADLINE_CACHE = {}
-
 
 def parse_deadlines(html, day, venue):
     soup = BeautifulSoup(html, "html.parser")
@@ -795,15 +823,22 @@ def api_deadlines():
         return jsonify({"error": "開催日・場を確認してください。"}), 400
     try:
         datetime.strptime(day, "%Y%m%d")
-        key = (day, code)
-        cached = _DEADLINE_CACHE.get(key)
-        if cached and time.monotonic() - cached[0] < 180:
-            return jsonify({"day": day, "venue": code, "deadlines": cached[1]})
-        times = parse_deadlines(official_html("racelist", {"hiduke": day, "place_no": int(code), "race_no": 1}), day, int(code))
-        if times:
-            if len(_DEADLINE_CACHE) >= 48:
-                _DEADLINE_CACHE.pop(next(iter(_DEADLINE_CACHE)), None)
-            _DEADLINE_CACHE[key] = (time.monotonic(), times)
+        with _DEADLINE_LOCK:
+            cached = cached_deadlines(day, code)
+        if cached is not None:
+            return jsonify({"day": day, "venue": code, "deadlines": cached})
+        with _DEADLINE_INFLIGHT[int(code) - 1]:
+            # Concurrent tabs waiting for this same page reuse the first result.
+            with _DEADLINE_LOCK:
+                cached = cached_deadlines(day, code)
+            if cached is not None:
+                return jsonify({"day": day, "venue": code, "deadlines": cached})
+            identity = {"hiduke": day, "place_no": int(code), "race_no": 1}
+            html = official_html("racelist", identity)
+            with _DEADLINE_LOCK:
+                times = remember_deadlines(html, identity)
+            if times is None:
+                raise ValueError("公式の締切予定を確認できません。")
         return jsonify({"day": day, "venue": code, "deadlines": times})
     except (ValueError, requests.RequestException):
         return jsonify({"error": "公式の締切予定を確認できません。"}), 502
