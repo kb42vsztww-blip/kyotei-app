@@ -1677,7 +1677,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (fixedKey) {
         try { fixedRecord = await getFirstPrediction(fixedKey); } catch {}
         if (id !== predictAttempt) return;
-        if (fixedRecord && Array.isArray(fixedRecord.ranked) && Array.isArray(fixedRecord.combos) && fixedRecord.combos.length) {
+        if (fixedRecord && Array.isArray(fixedRecord.ranked) && Array.isArray(fixedRecord.combos) && fixedRecord.combos.length === (preExhibition ? 12 : 6)) {
           data = { ranked: fixedRecord.ranked, combos: fixedRecord.combos, likelyStyle: fixedRecord.likelyStyle };
           historyStatus.textContent = phaseLabel(phase) + 'の初回予想を表示しています（固定）';
         }
@@ -1708,7 +1708,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               await addFirstPrediction({ ...identity, key: fixedKey, phase, savedAt: new Date().toISOString(), combos: data.combos.map(({key, prob}) => ({key, prob})), ranked: data.ranked, likelyStyle: data.likelyStyle });
               historyStatus.textContent = phaseLabel(phase) + 'の初回予想を保存しました';
               if (historyBox.open) void displayHistory();
-            } else if (Array.isArray(fixedRecord.combos) && fixedRecord.combos.length) {
+            } else if (Array.isArray(fixedRecord.combos) && fixedRecord.combos.length === (preExhibition ? 12 : 6)) {
               data = { ...data, combos: fixedRecord.combos };
               if (!Array.isArray(fixedRecord.ranked)) {
                 await putFirstPrediction({ ...fixedRecord, ranked: data.ranked, likelyStyle: data.likelyStyle });
