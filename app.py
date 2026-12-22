@@ -1087,7 +1087,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
       <div id="fetchStatus" class="text-[11px] text-slate-500 hidden"></div>
       <button id="refreshRaceBtn" type="button" class="hidden px-3 py-1.5 rounded-lg border border-sky-300 text-sky-800 text-[11px] font-bold">最新を取り直す</button>
-      <div id="dbDiag" class="text-[10px] text-slate-400"></div>
     </section>
 
     <!-- Text Paste Card -->
@@ -1414,25 +1413,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         tx.onabort = () => reject(tx.error || new Error('保存できません'));
       });
     }
-
-    async function diagDb() {
-      const el = document.getElementById('dbDiag');
-      if (!el) return;
-      try {
-        const db = await predictionDb();
-        const stores = Array.from(db.objectStoreNames).join(',');
-        let snapState = '未確認';
-        try {
-          await putSnapshot({ key: '__probe__', day: '', venue: '', race: 0, boats: [], savedAt: new Date().toISOString() });
-          const back = await getSnapshot('__probe__');
-          snapState = back ? '書込・読込OK' : '読戻しなし';
-        } catch (e) { snapState = 'エラー:' + ((e && e.name) || e); }
-        el.textContent = `保存DB: ver${db.version} / stores=${stores} / snap=${snapState}`;
-      } catch (e) {
-        el.textContent = '保存DB: 開けない ' + ((e && e.name) || e);
-      }
-    }
-    void diagDb();
 
     async function readPredictions(limit) {
       const db = await predictionDb();
