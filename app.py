@@ -1265,10 +1265,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById('venueGrid').querySelectorAll('[data-meet]').forEach(el => {
         const notHeld = known && !venueDay.codes.has(el.dataset.meet);
         el.textContent = !known ? '開催未確認' : notHeld ? '開催なし' : '開催あり';
-        el.closest('.venue-card')?.classList.toggle('venue-no-meeting', notHeld);
+        const card = el.closest('.venue-card');
+        card?.classList.toggle('venue-no-meeting', notHeld);
+        if (card) card.style.display = notHeld ? 'none' : '';
       });
+      if (known) void loadVenueNextDeadlines();
     }
 
+    let venueDayRetries = 0;
     function loadVenueDay() {
       if (venueDay?.day === jstDate()) return Promise.resolve();
       if (venueListRequest) return venueListRequest;
@@ -1279,11 +1283,46 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           const data = await res.json();
           if (Array.isArray(data.venues)) {
             venueDay = {day:data.day, codes:new Set(data.venues.map(v=>v.code))};
+            venueDayRetries = 0;
             updateVenueBadges();
           }
-        } catch {} finally { venueListRequest = null; }
+        } catch {} finally {
+          venueListRequest = null;
+          if (venueDay?.day !== jstDate() && venueDayRetries < 3) {
+            venueDayRetries++;
+            setTimeout(() => void loadVenueDay(), 5000);
+          }
+        }
       })();
       return venueListRequest;
+    }
+
+    async function loadVenueNextDeadlines() {
+      if (!venueDay || venueDay.day !== jstDate()) return;
+      const day = venueDay.day;
+      const parts = new Intl.DateTimeFormat('en-US', {timeZone:'Asia/Tokyo', hour:'2-digit', minute:'2-digit', hour12:false}).formatToParts(new Date());
+      const nowHM = String(parts.find(p => p.type === 'hour').value).padStart(2, '0') + ':' + String(parts.find(p => p.type === 'minute').value).padStart(2, '0');
+      await Promise.all([...venueDay.codes].map(async code => {
+        const el = document.querySelector(`[data-next="${code}"]`);
+        if (!el) return;
+        const key = day + ':' + code;
+        let info = scheduledTimes.get(key);
+        if (!info || Date.now() - info.at >= 180000) {
+          try {
+            const res = await fetch('/api/race/deadlines?' + new URLSearchParams({day, venue: code}), {cache:'no-store'});
+            const data = res.ok ? await res.json() : null;
+            if (data?.day === day && data?.venue === code) {
+              info = {at: Date.now(), times: data.deadlines};
+              scheduledTimes.set(key, info);
+            }
+          } catch {}
+        }
+        if (!info?.times) { el.textContent = ''; return; }
+        const upcoming = Object.entries(info.times)
+          .filter(([, t]) => /^\d{2}:\d{2}$/.test(t) && t > nowHM)
+          .sort((a, b) => a[1].localeCompare(b[1]));
+        el.textContent = upcoming.length ? `次 ${upcoming[0][0]}R ${upcoming[0][1]}` : '本日終了';
+      }));
     }
 
     function paintRaceSchedule() {
@@ -1499,6 +1538,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               ${v.badge}
             </div>
             <div data-meet="${v.code}" class="text-[9px] font-bold text-slate-600">開催未確認</div>
+            <div data-next="${v.code}" class="text-[9px] font-bold text-sky-800"></div>
           </div>
         </button>
       `).join('');
@@ -1533,6 +1573,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById('backBtn').classList.add('hidden');
       document.getElementById('headerTitle').textContent = '全国24場 レース場一覧';
       document.getElementById('headerSub').textContent = '場をタップして予想画面を開く';
+      void loadVenueDay();
+      if (venueDay?.day === jstDate()) void loadVenueNextDeadlines();
     }
 
     function updateHeader() {
