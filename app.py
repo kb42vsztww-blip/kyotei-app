@@ -999,7 +999,7 @@ def health():
 # 送り込まれた予想（Ω展示後・MIYUKI）の保存。app.py と同じフォルダの
 # DATABASE_URL が設定されている本番は PostgreSQL で管理する。
 # 未設定の場合に限り、従来どおり imported_data.json を使う。
-# 同じ date+kind の再送は、その日のその種別を丸ごと置き換える。
+# 同じ日付・種別はレース単位で更新し、未送信・空の予想は消さない。
 IMPORTED_DATA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "imported_data.json")
 _IMPORT_LOCK = Lock()
 _TICKET_RE = re.compile(r"^([1-6])-([1-6])-([1-6])$")
@@ -1083,6 +1083,26 @@ _IMPORTS_INSERT = """INSERT INTO kyotei_imported_predictions (race_date, kind, r
     VALUES (CAST(%s AS date), %s, CAST(%s AS jsonb))"""
 _IMPORTS_UPSERT = _IMPORTS_INSERT + """ ON CONFLICT (race_date, kind)
     DO UPDATE SET races = EXCLUDED.races"""
+_IMPORTS_ARCHIVE_DDL = """CREATE TABLE IF NOT EXISTS kyotei_imported_revisions (
+    race_date date NOT NULL, kind text NOT NULL, archived_at timestamptz NOT NULL DEFAULT now(),
+    races jsonb NOT NULL CHECK (jsonb_typeof(races) = 'array')
+)"""
+_IMPORTS_ARCHIVE = """INSERT INTO kyotei_imported_revisions (race_date, kind, races)
+    VALUES (CAST(%s AS date), %s, CAST(%s AS jsonb))"""
+
+
+def merge_imported_races(kind, old, incoming):
+    # Only nonempty predictions replace a race. Other races and the opposite
+    # prediction source are left unchanged, including on empty submissions.
+    key = lambda r: (r["jcd"],r["raceNo"])
+    old = [r for r in old if isinstance(r,dict) and "jcd" in r and "raceNo" in r] if isinstance(old,list) else []
+    merged = {key(r):r for r in old}
+    for race in incoming:
+        has_picks = bool(race.get("tickets")) if kind=="miyuki" else bool(race.get("main") or race.get("osae"))
+        if not has_picks:
+            continue
+        merged[key(race)] = race
+    return list(merged.values())
 
 
 class ImportStorageUnavailable(RuntimeError):
@@ -1123,8 +1143,16 @@ def store_imported_day_kind(day: str, kind: str, races: list) -> None:
     if _DATABASE_URL:
         try:
             with connect_import_storage() as connection:
-                connection.execute(_IMPORTS_UPSERT,
-                                   (day, kind, json.dumps(races, ensure_ascii=False)))
+                connection.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",(f"import:{day}:{kind}",))
+                day_entry = dict(connection.execute(_IMPORTS_SELECT,(day,)).fetchall())
+                previous = day_entry.get(kind,[])
+                merged = merge_imported_races(kind,previous,races)
+                if merged != previous:
+                    if previous:
+                        connection.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("imported_revision_ddl",))
+                        connection.execute(_IMPORTS_ARCHIVE_DDL)
+                        connection.execute(_IMPORTS_ARCHIVE,(day,kind,json.dumps(previous,ensure_ascii=False)))
+                    connection.execute(_IMPORTS_UPSERT,(day,kind,json.dumps(merged,ensure_ascii=False)))
             return  # success only after the connection context committed
         except Exception:
             raise ImportStorageUnavailable from None
@@ -1133,7 +1161,7 @@ def store_imported_day_kind(day: str, kind: str, races: list) -> None:
         day_entry = data.get(day)
         if not isinstance(day_entry, dict):
             day_entry = {}
-        day_entry[kind] = races
+        day_entry[kind] = merge_imported_races(kind,day_entry.get(kind,[]),races)
         data[day] = day_entry
         save_imported(data)
 
@@ -1491,8 +1519,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <option value="4">4点</option>
             <option value="6">6点</option>
             <option value="8">8点</option>
-            <option value="10">10点</option>
-            <option value="12" selected>12点</option>
+            <option value="10" selected>10点</option>
+            <option value="12">12点</option>
           </select>
         </label>
       </div>
@@ -1593,7 +1621,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <label id="prePointControl" class="text-xs font-bold items-center gap-2">
         展示前の点数
         <select id="prePointCount" class="border rounded px-2 py-1" aria-label="展示前の点数">
-          <option value="4">4点</option><option value="6">6点</option><option value="8">8点</option><option value="10">10点</option><option value="12" selected>12点</option>
+          <option value="4">4点</option><option value="6">6点</option><option value="8">8点</option><option value="10" selected>10点</option><option value="12">12点</option>
         </select>
       </label>
       <p id="predictionSaveStatus" class="text-xs text-slate-600" aria-live="polite"></p>
@@ -1642,6 +1670,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function clearPrediction(label) {
+      tripleAttempt++;
       individualResult = null;
       document.getElementById('styleBadge').textContent = label;
       document.getElementById('combosCaption').textContent = '';
@@ -2191,7 +2220,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function drawIndividualCombos(combos, phase) {
       const selected = Number(document.getElementById('prePointCount').value);
-      const count = phase === 'pre' ? ([4, 6, 8, 10, 12].includes(selected) ? selected : 12) : 6;
+      const count = phase === 'pre' ? ([4, 6, 8, 10, 12].includes(selected) ? selected : 10) : 6;
       const topCombos = combos.slice(0, count);
       document.getElementById('combosCaption').textContent = 'おすすめ3連単（上位' + count + '点）';
       document.getElementById('combosOutput').innerHTML = topCombos.map(c => `
@@ -2256,30 +2285,42 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     let tripleDay = null;
     let tripleMap = new Map();
+    let tripleAttempt = 0;
+    const importedDayCache = new Map();
 
-    async function drawTriple(identity, combos) {
+    async function drawTriple(identity, combos, cachedOnly = false) {
       const box = document.getElementById('tripleOutput');
-      if (!box) return;
-      box.replaceChildren();
-      if (!identity?.day || !identity?.venue) return;
-      {
-        tripleMap = new Map();
-        const iso = identity.day.slice(0, 4) + '-' + identity.day.slice(4, 6) + '-' + identity.day.slice(6, 8);
+      if (!box || !identity?.day || !identity?.venue) return;
+      const attempt = ++tripleAttempt;
+      const current = () => attempt === tripleAttempt && selectedDate === identity.day &&
+        selectedVenue?.code === identity.venue && selectedRace === identity.race &&
+        !document.getElementById('raceView').classList.contains('hidden');
+      let map = importedDayCache.get(identity.day);
+      if (!cachedOnly || !map) {
+        const iso = identity.day.slice(0,4)+'-'+identity.day.slice(4,6)+'-'+identity.day.slice(6,8);
         try {
-          const res = await fetch('/api/imported?date=' + iso, { cache: 'no-store' });
+          const res = await fetch('/api/imported?date='+iso,{cache:'no-store'});
           if (res.ok) {
             const data = await res.json();
-            for (const r of data.omega?.races || []) {
-              const k = r.jcd + '-' + r.raceNo;
-              tripleMap.set(k, { ...(tripleMap.get(k) || {}), omega: r });
-            }
-            for (const r of data.miyuki?.races || []) {
-              const k = r.jcd + '-' + r.raceNo;
-              tripleMap.set(k, { ...(tripleMap.get(k) || {}), miyuki: r });
+            if (data.date === iso) {
+              map = new Map();
+              for (const r of data.omega?.races || []) {
+                const k = r.jcd+'-'+r.raceNo;
+                map.set(k,{...(map.get(k)||{}),omega:r});
+              }
+              for (const r of data.miyuki?.races || []) {
+                const k = r.jcd+'-'+r.raceNo;
+                map.set(k,{...(map.get(k)||{}),miyuki:r});
+              }
+              importedDayCache.set(identity.day,map);
             }
           }
         } catch {}
       }
+      if (!current()) return;
+      box.replaceChildren();
+      tripleMap = map || new Map();
+      tripleDay = identity.day;
       const entry = tripleMap.get(identity.venue + '-' + identity.race);
       const head = document.createElement('div');
       head.className = 'font-bold text-slate-800';
@@ -2383,7 +2424,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       `).join('');
       individualResult = { id, phase, combos: data.combos };
       const topCombos = drawIndividualCombos(data.combos, phase);
-      if (identity && !previewOnly) void drawTriple(identity, data.combos);
+      if (identity && !previewOnly) void drawTriple(identity, topCombos);
     }
 
     document.getElementById('backBtn').addEventListener('click', showVenues);
@@ -2504,7 +2545,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.getElementById('prePointCount').addEventListener('change', () => {
       const result = individualResult;
       if (activePredictionPhase() === 'pre' && result?.phase === 'pre' && result.id === predictAttempt) {
-        drawIndividualCombos(result.combos, 'pre');
+        const top = drawIndividualCombos(result.combos, 'pre');
+        if (selectedDate) void drawTriple({day:selectedDate,venue:selectedVenue.code,race:selectedRace},top,true);
       }
     });
 
@@ -2520,12 +2562,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function batchPointCount(phase) {
       const selected = Number(preBatchCount.value);
-      return phase === 'pre' ? ([4, 6, 8, 10, 12].includes(selected) ? selected : 12) : 6;
+      return phase === 'pre' ? ([4, 6, 8, 10, 12].includes(selected) ? selected : 10) : 6;
     }
 
     let importedMap = new Map();
+    let importedMapDay = null;
 
     async function loadImported(dayKey) {
+      if (importedMapDay!==dayKey) {importedMap=importedDayCache.get(dayKey)||new Map();importedMapDay=dayKey;}
       const iso = dayKey.slice(0, 4) + '-' + dayKey.slice(4, 6) + '-' + dayKey.slice(6, 8);
       try {
         const res = await fetch('/api/imported?date=' + iso, { cache: 'no-store' });
@@ -2540,18 +2584,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           const k = r.jcd + '-' + r.raceNo;
           map.set(k, { ...(map.get(k) || {}), miyuki: r });
         }
+        if (data.date!==iso) return;
+        importedDayCache.set(dayKey,map);
+        if (importedMapDay!==dayKey) return;
         importedMap = map;
-        if (batch) batch.rows.forEach(row => drawCombined(row));
+        if (batch?.day===dayKey) batch.rows.forEach(row => drawCombined(row));
       } catch {}
     }
 
     function drawCombined(row) {
       if (!row.comboLine) return;
       row.comboLine.replaceChildren();
-      if (batch?.phase !== 'pre' || row.status !== 'ready') return;
+      if (batch?.phase !== 'pre' || row.status !== 'ready' || importedMapDay !== batch.day) return;
       const entry = importedMap.get(row.venue + '-' + row.race);
       if (!entry?.omega && !entry?.miyuki) return;
-      const merged = mergeTripleSets(row.combos.map(c => c.key), entry.miyuki?.tickets || [],
+      const merged = mergeTripleSets(row.combos.slice(0,batchPointCount("pre")).map(c => c.key), entry.miyuki?.tickets || [],
         [...(entry.omega?.main || []), ...(entry.omega?.osae || [])]);
       fillTripleBox(row.comboLine, merged, !entry.omega);
     }
