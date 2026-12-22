@@ -1233,6 +1233,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let fetchAttempt = 0, predictAttempt = 0;
     let sourceController = null;
     let switchTimer = null;
+    let venueDeadlineTimer = null, venueDeadlineSweep = false;
 
     function emptyBoats() {
       return Array.from({ length: 6 }, (_, i) => ({
@@ -1284,7 +1285,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       clearPrediction('データ取得中');
       renderBoatInputs();
       paintRaceSchedule();
-      void loadRaceSchedule();
       document.getElementById('refreshRaceBtn').classList.add('hidden');
       void openSelectedRace();
     }
@@ -1309,8 +1309,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById('refreshRaceBtn').classList.remove('hidden');
       await runPredict({ day: snap.day, venue, race, venueName: selectedVenue.name });
       const exhibitionComplete = boats.length === 6 && boats.every(b => b.exTime != null);
-      if (!exhibitionComplete && selectedVenue?.code === venue && selectedRace === race) {
-        switchTimer = setTimeout(() => fetchRace(true), 180);
+      if (selectedVenue?.code === venue && selectedRace === race &&
+          !document.getElementById('raceView').classList.contains('hidden')) {
+        if (exhibitionComplete) void loadRaceSchedule();
+        else switchTimer = setTimeout(() => fetchRace(true), 180);
       }
     }
 
@@ -1329,7 +1331,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         card?.classList.toggle('venue-no-meeting', notHeld);
         if (card) card.style.display = notHeld ? 'none' : '';
       });
-      if (known) void loadVenueNextDeadlines();
+      if (known) scheduleVenueDeadlineSweep();
     }
 
     let venueDayRetries = 0;
@@ -1357,32 +1359,58 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return venueListRequest;
     }
 
+    function venueListVisible() {
+      return !document.getElementById('venuesView').classList.contains('hidden');
+    }
+
+    function scheduleVenueDeadlineSweep() {
+      if (!venueListVisible() || venueDeadlineSweep || venueDeadlineTimer !== null) return;
+      venueDeadlineTimer = setTimeout(() => {
+        venueDeadlineTimer = null;
+        void loadVenueNextDeadlines();
+      }, 1000);
+    }
+
     async function loadVenueNextDeadlines() {
-      if (!venueDay || venueDay.day !== jstDate()) return;
+      if (venueDeadlineSweep || !venueListVisible() || !venueDay || venueDay.day !== jstDate()) return;
       const day = venueDay.day;
       const parts = new Intl.DateTimeFormat('en-US', {timeZone:'Asia/Tokyo', hour:'2-digit', minute:'2-digit', hour12:false}).formatToParts(new Date());
       const nowHM = String(parts.find(p => p.type === 'hour').value).padStart(2, '0') + ':' + String(parts.find(p => p.type === 'minute').value).padStart(2, '0');
-      await Promise.all([...venueDay.codes].map(async code => {
-        const el = document.querySelector(`[data-next="${code}"]`);
-        if (!el) return;
-        const key = day + ':' + code;
-        let info = scheduledTimes.get(key);
-        if (!info || Date.now() - info.at >= 180000) {
-          try {
-            const res = await fetch('/api/race/deadlines?' + new URLSearchParams({day, venue: code}), {cache:'no-store'});
-            const data = res.ok ? await res.json() : null;
-            if (data?.day === day && data?.venue === code) {
-              info = {at: Date.now(), times: data.deadlines};
-              scheduledTimes.set(key, info);
+      venueDeadlineSweep = true;
+      try {
+        for (const code of venueDay.codes) {
+          // Let the individual screen take priority. At most one list request is in flight.
+          if (!venueListVisible() || venueDay?.day !== day) break;
+          const el = document.querySelector(`[data-next="${code}"]`);
+          if (!el) continue;
+          const key = day + ':' + code;
+          let info = scheduledTimes.get(key);
+          if (!info || Date.now() - info.at >= 180000) {
+            if (scheduleRequests.has(key)) continue;
+            scheduleRequests.set(key, true);
+            try {
+              const res = await fetch('/api/race/deadlines?' + new URLSearchParams({day, venue: code}), {cache:'no-store'});
+              const data = res.ok ? await res.json() : null;
+              if (data?.day === day && data?.venue === code) {
+                info = {at: Date.now(), times: data.deadlines};
+                scheduledTimes.set(key, info);
+              }
+            } catch {} finally {
+              scheduleRequests.delete(key);
+              // Reuse a list request already on the wire when the selected venue is the same.
+              if (!venueListVisible() && selectedVenue?.code === code &&
+                  (selectedDate || jstDate()) === day) paintRaceSchedule();
             }
-          } catch {}
+          }
+          if (!info?.times) { el.textContent = ''; continue; }
+          const upcoming = Object.entries(info.times)
+            .filter(([, t]) => /^\d{2}:\d{2}$/.test(t) && t > nowHM)
+            .sort((a, b) => a[1].localeCompare(b[1]));
+          el.textContent = upcoming.length ? `次 ${upcoming[0][0]}R ${upcoming[0][1]}` : '本日終了';
         }
-        if (!info?.times) { el.textContent = ''; return; }
-        const upcoming = Object.entries(info.times)
-          .filter(([, t]) => /^\d{2}:\d{2}$/.test(t) && t > nowHM)
-          .sort((a, b) => a[1].localeCompare(b[1]));
-        el.textContent = upcoming.length ? `次 ${upcoming[0][0]}R ${upcoming[0][1]}` : '本日終了';
-      }));
+      } finally {
+        venueDeadlineSweep = false;
+      }
     }
 
     function paintRaceSchedule() {
@@ -1614,6 +1642,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function openVenue(v) {
+      clearTimeout(venueDeadlineTimer);
+      venueDeadlineTimer = null;
       selectedVenue = v;
       selectedRace = 1;
       document.getElementById('venuesView').classList.add('hidden');
@@ -1634,7 +1664,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById('headerTitle').textContent = '全国24場 レース場一覧';
       document.getElementById('headerSub').textContent = '場をタップして予想画面を開く';
       void loadVenueDay();
-      if (venueDay?.day === jstDate()) void loadVenueNextDeadlines();
+      if (venueDay?.day === jstDate()) scheduleVenueDeadlineSweep();
     }
 
     function updateHeader() {
