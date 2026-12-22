@@ -360,7 +360,7 @@ def parse_boats_from_text(text: str) -> List[Dict[str, Any]]:
 
 @app.route("/")
 def index():
-    resp = app.make_response(render_template_string(HTML_TEMPLATE, venues=VENUES))
+    resp = app.make_response(render_template_string(HTML_TEMPLATE, venues=VENUES, cloud_history_enabled=bool(_DATABASE_URL and VIEW_KEY)))
     if VIEW_KEY and request.args.get("key") == VIEW_KEY:
         resp.set_cookie("kyotei_view_key", VIEW_KEY, max_age=30 * 24 * 3600, httponly=True)
     return resp
@@ -985,7 +985,8 @@ def health():
 
 
 # 送り込まれた予想（Ω展示後・MIYUKI）の保存。app.py と同じフォルダの
-# imported_data.json に {date: {kind: [races...]}} で持つ。
+# DATABASE_URL が設定されている本番は PostgreSQL で管理する。
+# 未設定の場合に限り、従来どおり imported_data.json を使う。
 # 同じ date+kind の再送は、その日のその種別を丸ごと置き換える。
 IMPORTED_DATA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "imported_data.json")
 _IMPORT_LOCK = Lock()
@@ -1056,6 +1057,75 @@ def save_imported(data: Dict[str, Any]) -> None:
     os.replace(tmp_path, IMPORTED_DATA_PATH)
 
 
+# An explicitly selected durable backend must never fall back to the local disk.
+_DATABASE_URL = os.environ.get("DATABASE_URL", "")
+_IMPORTS_DDL = """CREATE TABLE IF NOT EXISTS kyotei_imported_predictions (
+    race_date date NOT NULL,
+    kind text NOT NULL CHECK (kind IN ('omega', 'miyuki')),
+    races jsonb NOT NULL CHECK (jsonb_typeof(races) = 'array'),
+    PRIMARY KEY (race_date, kind)
+)"""
+_IMPORTS_SELECT = """SELECT kind, races FROM kyotei_imported_predictions
+    WHERE race_date = CAST(%s AS date)"""
+_IMPORTS_INSERT = """INSERT INTO kyotei_imported_predictions (race_date, kind, races)
+    VALUES (CAST(%s AS date), %s, CAST(%s AS jsonb))"""
+_IMPORTS_UPSERT = _IMPORTS_INSERT + """ ON CONFLICT (race_date, kind)
+    DO UPDATE SET races = EXCLUDED.races"""
+
+
+class ImportStorageUnavailable(RuntimeError):
+    pass
+
+
+@contextmanager
+def connect_import_storage():
+    parsed = urlsplit(_DATABASE_URL)
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    if (parsed.scheme not in ("postgres", "postgresql") or not parsed.hostname or
+            query.get("sslmode") not in (["require"], ["verify-ca"], ["verify-full"])):
+        raise ImportStorageUnavailable("A PostgreSQL TLS connection URL is required.")
+    import psycopg
+
+    with psycopg.connect(_DATABASE_URL, connect_timeout=5) as connection:
+        connection.execute(
+            "SELECT set_config('statement_timeout', '5000', true), "
+            "set_config('lock_timeout', '3500', true)"
+        )
+        yield connection
+
+
+def read_imported_day(day: str) -> Dict[str, Any]:
+    # Preserve the original API response for missing/invalid day entries.
+    if not _DATABASE_URL:
+        value = load_imported().get(day)
+        return value if isinstance(value, dict) else {}
+    try:
+        with connect_import_storage() as connection:
+            return dict(connection.execute(_IMPORTS_SELECT, (day,)).fetchall())
+    except Exception:
+        # The driver error may contain connection details. Do not expose it.
+        raise ImportStorageUnavailable from None
+
+
+def store_imported_day_kind(day: str, kind: str, races: list) -> None:
+    if _DATABASE_URL:
+        try:
+            with connect_import_storage() as connection:
+                connection.execute(_IMPORTS_UPSERT,
+                                   (day, kind, json.dumps(races, ensure_ascii=False)))
+            return  # success only after the connection context committed
+        except Exception:
+            raise ImportStorageUnavailable from None
+    with _IMPORT_LOCK:
+        data = load_imported()
+        day_entry = data.get(day)
+        if not isinstance(day_entry, dict):
+            day_entry = {}
+        day_entry[kind] = races
+        data[day] = day_entry
+        save_imported(data)
+
+
 @app.post("/api/push")
 def api_push():
     if not PUSH_KEY or request.headers.get("X-Push-Key") != PUSH_KEY:
@@ -1072,14 +1142,10 @@ def api_push():
     except ValueError:
         return jsonify({"error": "日付を確認してください"}), 400
     races = clean_import_races(kind, payload.get("races"))
-    with _IMPORT_LOCK:
-        data = load_imported()
-        day_entry = data.get(day)
-        if not isinstance(day_entry, dict):
-            day_entry = {}
-        day_entry[kind] = races
-        data[day] = day_entry
-        save_imported(data)
+    try:
+        store_imported_day_kind(day, kind, races)
+    except ImportStorageUnavailable:
+        return jsonify({"error": "取り込み保存先に接続できませんでした。再試行してください。"}), 503
     return jsonify({"status": "ok", "date": day, "kind": kind, "races": len(races)})
 
 
@@ -1088,9 +1154,16 @@ def api_imported():
     day = request.args.get("date", "")
     if not re.fullmatch(r"20[0-9]{2}-[0-9]{2}-[0-9]{2}", day):
         return jsonify({"error": "日付を確認してください"}), 400
-    day_entry = load_imported().get(day)
-    if not isinstance(day_entry, dict):
+    try:
+        datetime.strptime(day, "%Y-%m-%d")
+    except ValueError:
+        # Older clients received an empty day for this syntactically shaped date.
         day_entry = {}
+    else:
+        try:
+            day_entry = read_imported_day(day)
+        except ImportStorageUnavailable:
+            return jsonify({"error": "取り込み保存先を読み込めませんでした。再試行してください。"}), 503
     omega = day_entry.get("omega")
     miyuki = day_entry.get("miyuki")
     return jsonify({
@@ -1098,6 +1171,144 @@ def api_imported():
         "omega": {"races": omega if isinstance(omega, list) else []},
         "miyuki": {"races": miyuki if isinstance(miyuki, list) else []},
     })
+
+
+_NATIVE_DDL = """CREATE TABLE IF NOT EXISTS kyotei_cloud_first (
+    race_date date NOT NULL,
+    venue text NOT NULL,
+    race_no smallint NOT NULL CHECK (race_no BETWEEN 1 AND 12),
+    phase text NOT NULL CHECK (phase IN ('pre','post')),
+    saved_at timestamptz NOT NULL,
+    record jsonb NOT NULL,
+    PRIMARY KEY (race_date, venue, race_no, phase, saved_at)
+)"""
+_NATIVE_INSERT = """INSERT INTO kyotei_cloud_first (race_date, venue, race_no, phase, saved_at, record)
+VALUES (CAST(%s AS date), %s, %s, %s, CAST(%s AS timestamptz), CAST(%s AS jsonb))
+ON CONFLICT (race_date, venue, race_no, phase, saved_at) DO NOTHING"""
+_NATIVE_SELECT = """SELECT record FROM kyotei_cloud_first
+WHERE race_date=CAST(%s AS date) AND venue=%s AND race_no=%s AND phase=%s
+ORDER BY saved_at ASC LIMIT 1"""
+# Same browser records are idempotent. A historical copy is never replaced.
+def valid_native_record(record):
+    if not isinstance(record, dict):
+        return False
+    day, venue, race, phase = (record.get(k) for k in ('day','venue','race','phase'))
+    if (not isinstance(day, str) or not re.fullmatch(r'20\d{6}', day)
+            or not isinstance(venue, str) or not re.fullmatch(r'(?:0[1-9]|1[0-9]|2[0-4])', venue)
+            or type(race) is not int or not 1 <= race <= 12 or phase not in ('pre','post')):
+        return False
+    if record.get('key') != f'{day}:{venue}:{race}:{phase}':
+        return False
+    try:
+        datetime.strptime(day, '%Y%m%d')
+        timestamp = datetime.fromisoformat(record['savedAt'].replace('Z','+00:00'))
+        if timestamp.utcoffset() is None:
+            return False
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return False
+    combos = record.get('combos')
+    if not isinstance(combos, list) or not 1 <= len(combos) <= 12:
+        return False
+    keys = []
+    for c in combos:
+        if not isinstance(c, dict):
+            return False
+        key, prob = c.get('key'), c.get('prob')
+        if (not isinstance(key, str) or not re.fullmatch(r'[1-6]-[1-6]-[1-6]', key)
+                or len(set(key.split('-'))) != 3 or type(prob) not in (int, float)
+                or not math.isfinite(prob) or not 0 <= prob <= 100):
+            return False
+        keys.append(key)
+    if len(set(keys)) != len(keys):
+        return False
+    try:
+        return len(json.dumps(record, ensure_ascii=False, allow_nan=False)) <= 20000
+    except (TypeError, ValueError):
+        return False
+
+def save_native(connection, records):
+    if not isinstance(records,list) or not records or len(records)>100 or not all(map(valid_native_record,records)):
+        raise ValueError('invalid archive')
+    for row in records:
+        date = datetime.strptime(row['day'], '%Y%m%d').date().isoformat()
+        connection.execute(_NATIVE_INSERT,(date,row['venue'],row['race'],row['phase'],row['savedAt'],
+                                   json.dumps(row,ensure_ascii=False,allow_nan=False)))
+    return len(records)
+
+
+_NATIVE_LIST = """SELECT record FROM (
+  SELECT DISTINCT ON (race_date,venue,race_no,phase) race_date,venue,race_no,phase,saved_at,record
+  FROM kyotei_cloud_first ORDER BY race_date,venue,race_no,phase,saved_at
+) firsts ORDER BY saved_at DESC LIMIT %s"""
+
+def safe_native_display(row):
+    if not valid_native_record(row):
+        return None
+    venue = next((v for v in VENUES if v["code"] == row["venue"]), None)
+    out = {k: row[k] for k in ("day","venue","race","phase","key","savedAt","combos")}
+    out["venueName"] = venue["name"]
+    out["combos"] = [{"key": c["key"], "prob": c["prob"]} for c in row["combos"]]
+    ranked = row.get("ranked")
+    if isinstance(ranked,list) and len(ranked)==6 and all(isinstance(b,dict) for b in ranked):
+        clean = []
+        for b in ranked:
+            if type(b.get("id")) is not int or not 1<=b["id"]<=6 or not isinstance(b.get("grade"),str) or b["grade"] not in GRADE_BONUS:
+                break
+            if b.get("mark") not in ("◎","○","▲","△","☆","") or not isinstance(b.get("tags"),list) or any(t not in ("展示1位","好モーター","A1級","F持ち注意","展開待ち") for t in b["tags"]):
+                break
+            fields=("winRate","motor","st","score","winProb")
+            if any(type(b.get(k)) not in (float,int) or not math.isfinite(b[k]) for k in fields):
+                break
+            if b.get("exTime") is not None and (type(b["exTime"]) not in (float,int) or not math.isfinite(b["exTime"])):
+                break
+            result={k:b[k] for k in ("id","grade","mark","tags",*fields)}
+            result["exTime"]=b.get("exTime")
+            clean.append(result)
+        if len(clean)==6 and {b["id"] for b in clean}==set(range(1,7)):
+            out["ranked"]=clean
+            style=row.get("likelyStyle")
+            out["likelyStyle"]=style if isinstance(style,str) and re.fullmatch(r"[1-6]コース [ぁ-んァ-ヶ一-龯 /（）]+",style) else ""
+    return out
+
+@app.get("/api/history/cloud")
+def api_cloud_history_get():
+    if not _DATABASE_URL or not VIEW_KEY:
+        return jsonify({"status":"disabled","records":[]})
+    try:
+        key=request.args.get("raceKey","")
+        with connect_import_storage() as connection:
+            if key:
+                match=re.fullmatch(r"(20[0-9]{6}):((?:0[1-9]|1[0-9]|2[0-4])):([1-9]|1[0-2]):(pre|post)",key)
+                if not match:
+                    return jsonify({"error":"レース情報を確認してください"}),400
+                day,venue,race,phase=match.groups()
+                iso=datetime.strptime(day,"%Y%m%d").date().isoformat()
+                data=connection.execute(_NATIVE_SELECT,(iso,venue,int(race),phase)).fetchall()
+            else:
+                limit=max(1,min(10000,int(request.args.get("limit","31"))))
+                data=connection.execute(_NATIVE_LIST,(limit,)).fetchall()
+        records=[record for row in data if (record:=safe_native_display(row[0])) is not None]
+        return jsonify({"status":"ok","records":records})
+    except ValueError:
+        return jsonify({"error":"レース情報を確認してください"}),400
+    except Exception:
+        return jsonify({"error":"クラウド保存先を読み込めませんでした"}),503
+
+@app.post("/api/history/cloud")
+def api_cloud_history_post():
+    if not _DATABASE_URL or not VIEW_KEY:
+        return jsonify({"error":"クラウド保存は未設定です"}),503
+    data=request.get_json(silent=True)
+    if not isinstance(data,dict):
+        return jsonify({"error":"保存内容を確認してください"}),400
+    try:
+        with connect_import_storage() as connection:
+            added=save_native(connection,data.get("records"))
+        return jsonify({"status":"ok","records":added})
+    except ValueError:
+        return jsonify({"error":"保存内容を確認してください"}),400
+    except Exception:
+        return jsonify({"error":"クラウド保存先に接続できませんでした"}),503
 
 
 HTML_TEMPLATE = r"""<!DOCTYPE html>
@@ -1201,7 +1412,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     <details id="predictionHistory" class="bg-white rounded-xl border border-sky-200 p-3 text-xs">
       <summary class="cursor-pointer font-bold">保存した予想</summary>
-      <p class="my-2 text-slate-600">このブラウザに保存した個別レースの初回予想です。公式結果・的中表示は含みません。</p>
+      <p class="my-2 text-slate-600">個別レースの初回予想です。公式結果・的中表示は含みません。</p><p id="cloudHistoryStatus" class="text-xs text-slate-600"></p>
       <div id="historyList">読み込み中…</div>
       <button type="button" id="historyMore" class="hidden mt-2 px-2 py-1 rounded border border-sky-300">さらに表示</button>
     </details>
@@ -1549,6 +1760,46 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let historyLimit = 30;
     let historyRender = 0;
     let dbOpen;
+    const cloudHistoryEnabled = {{ cloud_history_enabled | tojson }};
+    let archiveChain = Promise.resolve();
+    async function cloudArchive(records) {
+      if (!cloudHistoryEnabled || !records.length) return;
+      const res = await fetch('/api/history/cloud',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({records})});
+      if (!res.ok) throw new Error('クラウド保存失敗');
+      const data=await res.json();
+      if (data.status !== 'ok' || data.records !== records.length) throw new Error('クラウド保存確認失敗');
+    }
+    function archiveMarker(record) { return 'kyotei-cloud-archive-v1:'+record.key+':'+record.savedAt; }
+    function archived(record) { try { return localStorage.getItem(archiveMarker(record))==='1'; } catch {return false;} }
+    function queueArchive(records) {
+      if (!cloudHistoryEnabled || !records.length) return;
+      archiveChain=archiveChain.catch(()=>{}).then(async()=>{
+        const pending=records.filter(record=>!archived(record));
+        for(let i=0;i<pending.length;i+=50) {
+          const group=pending.slice(i,i+50);
+          await cloudArchive(group);
+          for(const row of group) { try { localStorage.setItem(archiveMarker(row),'1'); } catch {} }
+        }
+        document.getElementById('cloudHistoryStatus').textContent='クラウド保存確認済み';
+      }).catch(()=>{ document.getElementById('cloudHistoryStatus').textContent='クラウド保存未確認（この端末の保存は維持）'; });
+    }
+    async function syncExistingHistory() {
+      if(!cloudHistoryEnabled) return;
+      try {
+        const rows=await readPredictions(Number.MAX_SAFE_INTEGER);
+        queueArchive(rows);
+      } catch {
+        document.getElementById('cloudHistoryStatus').textContent='この端末の履歴のバックアップ未確認';
+      }
+    }
+    async function cloudRead(query) {
+      if (!cloudHistoryEnabled) return [];
+      const response=await fetch('/api/history/cloud?'+query,{cache:'no-store'});
+      if(!response.ok) throw new Error('クラウド履歴取得失敗');
+      const data=await response.json();
+      if(data.status!=='ok'||!Array.isArray(data.records)) throw new Error('クラウド履歴取得失敗');
+      return data.records;
+    }
 
     function predictionDb() {
       if (!dbOpen) {
@@ -1585,7 +1836,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         req.onerror = event => {
           if (req.error?.name === 'ConstraintError') { existing = true; event.preventDefault(); }
         };
-        tx.oncomplete = () => resolve(!existing);
+        tx.oncomplete = () => { if(!existing) queueArchive([record]); resolve(!existing); };
         tx.onabort = () => reject(tx.error || req.error || new Error('保存できません'));
       });
     }
@@ -1649,7 +1900,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const id = ++historyRender;
       const list = document.getElementById('historyList');
       try {
-        const rows = await readPredictions(historyLimit + 1);
+        let rows = await readPredictions(historyLimit + 1);
+        if (cloudHistoryEnabled) {
+          try {
+            const remote=await cloudRead('limit='+Math.min(10000,historyLimit+1));
+            const localByKey=new Map(rows.map(row=>[row.key,row]));
+            for(const row of remote) if(!localByKey.has(row.key)) localByKey.set(row.key,row);
+            rows=[...localByKey.values()].sort((a,b)=>String(b.savedAt).localeCompare(String(a.savedAt)));
+          } catch {
+            document.getElementById('cloudHistoryStatus').textContent='クラウド履歴未取得（端末の保存を表示）';
+          }
+        }
         if (id !== historyRender) return;
         const fmt = new Intl.DateTimeFormat('ja-JP',{
           timeZone:'Asia/Tokyo', year:'numeric', month:'numeric', day:'numeric',
@@ -2291,6 +2552,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     renderVenueGrid();
     void loadVenueDay();
     void loadImported(jstDate());
+    void syncExistingHistory();
   </script>
 </body>
 </html>
