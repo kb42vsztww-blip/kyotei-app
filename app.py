@@ -1343,6 +1343,25 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       });
     }
 
+    async function getFirstPrediction(key) {
+      const db = await predictionDb();
+      return new Promise((resolve, reject) => {
+        const req = db.transaction('first', 'readonly').objectStore('first').get(key);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    async function putFirstPrediction(record) {
+      const db = await predictionDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction('first', 'readwrite');
+        tx.objectStore('first').put(record);
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error || new Error('保存できません'));
+      });
+    }
+
     async function readPredictions(limit) {
       const db = await predictionDb();
       return new Promise((resolve,reject) => {
@@ -1651,26 +1670,55 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         clearPrediction('展示タイムが未取得です');
         return;
       }
-      const env = {
-        venueType: document.getElementById('venueType').value,
-        windDir: document.getElementById('windDir').value,
-        windSpeed: Number(document.getElementById('windSpeed').value) || 0,
-        waveHeight: 1
-      };
-      let data;
-      try {
-        const res = await fetch(preExhibition ? '/api/race/predict-pre' : '/api/predict', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ boats: boats.map(({ racerName, ...boat }) => boat), env })
-        });
-        data = await res.json();
-        if (!res.ok || data.error) throw new Error(data.error || '予想計算に失敗しました');
-      } catch (err) {
-        if (id === predictAttempt) clearPrediction(preExhibition && err.message.includes('6艇分') ? err.message : '予想を更新できませんでした');
-        return;
+      const identity = saveIdentity || (selectedDate ? { day: selectedDate, venue: selectedVenue.code, race: selectedRace } : null);
+      const fixedKey = identity ? [identity.day, identity.venue, identity.race, phase].join(':') : null;
+      let data = null;
+      let fixedRecord = null;
+      if (fixedKey) {
+        try { fixedRecord = await getFirstPrediction(fixedKey); } catch {}
+        if (id !== predictAttempt) return;
+        if (fixedRecord && Array.isArray(fixedRecord.ranked) && Array.isArray(fixedRecord.combos) && fixedRecord.combos.length) {
+          data = { ranked: fixedRecord.ranked, combos: fixedRecord.combos, likelyStyle: fixedRecord.likelyStyle };
+          historyStatus.textContent = phaseLabel(phase) + 'の初回予想を表示しています（固定）';
+        }
       }
-      if (id !== predictAttempt) return;
+      if (!data) {
+        const env = {
+          venueType: document.getElementById('venueType').value,
+          windDir: document.getElementById('windDir').value,
+          windSpeed: Number(document.getElementById('windSpeed').value) || 0,
+          waveHeight: 1
+        };
+        try {
+          const res = await fetch(preExhibition ? '/api/race/predict-pre' : '/api/predict', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ boats: boats.map(({ racerName, ...boat }) => boat), env })
+          });
+          data = await res.json();
+          if (!res.ok || data.error) throw new Error(data.error || '予想計算に失敗しました');
+        } catch (err) {
+          if (id === predictAttempt) clearPrediction(preExhibition && err.message.includes('6艇分') ? err.message : '予想を更新できませんでした');
+          return;
+        }
+        if (id !== predictAttempt) return;
+        if (fixedKey) {
+          try {
+            if (!fixedRecord) {
+              await addFirstPrediction({ ...identity, key: fixedKey, phase, savedAt: new Date().toISOString(), combos: data.combos.map(({key, prob}) => ({key, prob})), ranked: data.ranked, likelyStyle: data.likelyStyle });
+              historyStatus.textContent = phaseLabel(phase) + 'の初回予想を保存しました';
+              if (historyBox.open) void displayHistory();
+            } else if (Array.isArray(fixedRecord.combos) && fixedRecord.combos.length) {
+              data = { ...data, combos: fixedRecord.combos };
+              if (!Array.isArray(fixedRecord.ranked)) {
+                await putFirstPrediction({ ...fixedRecord, ranked: data.ranked, likelyStyle: data.likelyStyle });
+              }
+              historyStatus.textContent = phaseLabel(phase) + 'の初回予想を表示しています（固定）';
+            }
+          } catch {}
+          if (id !== predictAttempt) return;
+        }
+      }
       document.getElementById('styleBadge').textContent = preExhibition ? '展示前予想（展示タイム不使用）' : '展示後｜' + data.likelyStyle;
       document.getElementById('rankingOutput').innerHTML = data.ranked.map(b => `
         <div class="flex items-center justify-between p-2 rounded-xl border border-slate-100 bg-slate-50">
@@ -1690,11 +1738,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       `).join('');
       individualResult = { id, phase, combos: data.combos };
       const topCombos = drawIndividualCombos(data.combos, phase);
-      const tripleIdentity = saveIdentity || (selectedDate ? { day: selectedDate, venue: selectedVenue.code, race: selectedRace } : null);
-      if (tripleIdentity) void drawTriple(tripleIdentity, data.combos);
-      if (saveIdentity && (!preExhibition || !completeExhibition)) {
-        void rememberFirstPrediction(saveIdentity, phase, topCombos, () => id === predictAttempt);
-      }
+      if (identity) void drawTriple(identity, data.combos);
     }
 
     document.getElementById('backBtn').addEventListener('click', showVenues);
