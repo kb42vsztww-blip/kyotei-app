@@ -473,13 +473,27 @@ def daily_codes(html, day):
     return codes
 
 
+SCHEDULE_TTL_SECONDS = 1800
+
+
 def today_schedule():
     day = datetime.now(JST).strftime("%Y%m%d")
     now = time.monotonic()
-    if _SCHEDULE_CACHE.get("day") == day and now - _SCHEDULE_CACHE["ts"] < CACHE_TTL_SECONDS:
+    if _SCHEDULE_CACHE.get("day") == day and now - _SCHEDULE_CACHE["ts"] < SCHEDULE_TTL_SECONDS:
         return _SCHEDULE_CACHE["data"]
-    response = requests.get(BOATRACE_INDEX, params={"hd": day}, timeout=REQUEST_TIMEOUT)
-    response.raise_for_status()
+    response = None
+    last_error = None
+    for _attempt in range(3):
+        try:
+            response = requests.get(BOATRACE_INDEX, params={"hd": day}, timeout=REQUEST_TIMEOUT)
+            response.raise_for_status()
+            break
+        except requests.RequestException as exc:
+            last_error = exc
+            response = None
+            time.sleep(2)
+    if response is None:
+        raise last_error
     codes = daily_codes(response.content, day)
     data = {"day": day, "venues": [v for v in VENUES if v["code"] in codes]}
     _SCHEDULE_CACHE.update(day=day, ts=now, data=data)
@@ -1853,7 +1867,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           body: JSON.stringify(automatic ? { venue, race } : { url, venue, race }),
           signal: controller.signal
         });
-        const data = await res.json();
+        const data = await readJsonResponse(res);
         if (!current()) return;
         if (!res.ok) {
           status.textContent = `${selectedVenue.name} ${race}R：${data.error || '取得に失敗しました'}`;
@@ -2010,6 +2024,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return { day: schedule.day, phase, rows };
     }
 
+    async function readJsonResponse(res) {
+      const text = await res.text();
+      try {
+        return JSON.parse(text);
+      } catch {
+        throw new Error('サーバーから応答がありませんでした');
+      }
+    }
+
     async function runBatch(retryOnly = false, phase = "post") {
       if (batchRunning) return;
       batchRunning = true;
@@ -2019,7 +2042,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (!retryOnly) {
           allStatus.textContent = '公式の開催一覧を確認中…';
           const res = await fetch('/api/today', { cache: 'no-store' });
-          const data = await res.json();
+          const data = await readJsonResponse(res);
           if (!res.ok) throw new Error(data.error);
           batch = prepareBatch(data, phase);
         }
@@ -2035,7 +2058,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               body: JSON.stringify({ day: batch.day, venue: row.venue, race: row.race,
                 ...(batch.phase === 'pre' ? { phase: 'pre' } : {}) })
             });
-            const data = await res.json();
+            const data = await readJsonResponse(res);
             if (res.status === 409) throw Object.assign(new Error(data.error), { dayChanged: true });
             if (!res.ok) throw new Error(data.error || '取得できませんでした');
             row.status = data.status;
