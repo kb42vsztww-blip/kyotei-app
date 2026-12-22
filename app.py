@@ -1086,6 +1086,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </button>
       </div>
       <div id="fetchStatus" class="text-[11px] text-slate-500 hidden"></div>
+      <button id="refreshRaceBtn" type="button" class="hidden px-3 py-1.5 rounded-lg border border-sky-300 text-sky-800 text-[11px] font-bold">最新を取り直す</button>
     </section>
 
     <!-- Text Paste Card -->
@@ -1224,7 +1225,33 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       renderBoatInputs();
       paintRaceSchedule();
       void loadRaceSchedule();
-      switchTimer = setTimeout(() => fetchRace(true), 180);
+      document.getElementById('refreshRaceBtn').classList.add('hidden');
+      void openSelectedRace();
+    }
+
+    async function openSelectedRace() {
+      const venue = selectedVenue.code, race = selectedRace;
+      let snap = null;
+      try { snap = await getSnapshot([jstDate(), venue, race].join(':')); } catch {}
+      if (selectedVenue?.code !== venue || selectedRace !== race) return;
+      if (!snap || !Array.isArray(snap.boats) || snap.boats.length !== 6) {
+        switchTimer = setTimeout(() => fetchRace(true), 180);
+        return;
+      }
+      selectedDate = snap.day;
+      updateHeader();
+      boats = snap.boats;
+      predictionPhase = null;
+      renderBoatInputs();
+      const status = document.getElementById('fetchStatus');
+      status.classList.remove('hidden');
+      status.textContent = `${snap.raceName || (selectedVenue.name + ' ' + race + 'R')}：保存したデータを表示しています。`;
+      document.getElementById('refreshRaceBtn').classList.remove('hidden');
+      await runPredict({ day: snap.day, venue, race, venueName: selectedVenue.name });
+      const exhibitionComplete = boats.length === 6 && boats.every(b => b.exTime != null);
+      if (!exhibitionComplete && selectedVenue?.code === venue && selectedRace === race) {
+        switchTimer = setTimeout(() => fetchRace(true), 180);
+      }
     }
 
     function jstDate(format = 'key') {
@@ -1312,10 +1339,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     function predictionDb() {
       if (!dbOpen) {
         dbOpen = new Promise((resolve, reject) => {
-          const req = indexedDB.open('kyotei-cloud-predictions', 1);
+          const req = indexedDB.open('kyotei-cloud-predictions', 2);
           req.onupgradeneeded = () => {
-            const store = req.result.createObjectStore('first', {keyPath:'key'});
-            store.createIndex('bySavedAt','savedAt');
+            const db = req.result;
+            if (!db.objectStoreNames.contains('first')) {
+              const store = db.createObjectStore('first', {keyPath:'key'});
+              store.createIndex('bySavedAt','savedAt');
+            }
+            if (!db.objectStoreNames.contains('snap')) {
+              db.createObjectStore('snap', {keyPath:'key'});
+            }
           };
           req.onsuccess = () => {
             const db = req.result;
@@ -1357,6 +1390,25 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return new Promise((resolve, reject) => {
         const tx = db.transaction('first', 'readwrite');
         tx.objectStore('first').put(record);
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error || new Error('保存できません'));
+      });
+    }
+
+    async function getSnapshot(key) {
+      const db = await predictionDb();
+      return new Promise((resolve, reject) => {
+        const req = db.transaction('snap', 'readonly').objectStore('snap').get(key);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    async function putSnapshot(record) {
+      const db = await predictionDb();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction('snap', 'readwrite');
+        tx.objectStore('snap').put(record);
         tx.oncomplete = () => resolve();
         tx.onabort = () => reject(tx.error || new Error('保存できません'));
       });
@@ -1770,8 +1822,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         updateHeader();
         boats = data.boats;
         renderBoatInputs();
+        document.getElementById('refreshRaceBtn').classList.add('hidden');
         const day = /^([0-9]{8})\s/.exec(data.raceName || '')?.[1];
         const identity = day ? {day, venue, race, venueName:selectedVenue.name} : null;
+        if (identity && boats.length === 6) {
+          void putSnapshot({ key: [identity.day, identity.venue, identity.race].join(':'), day: identity.day, venue, race, venueName: selectedVenue.name, raceName: data.raceName, source: data.source, missing: !!data.missing, boats, savedAt: new Date().toISOString() }).catch(() => {});
+        }
         await runPredict(identity);
         if (current()) status.textContent = data.missing
           ? `${data.raceName}：確認できた項目のみ反映。空欄は未取得です。`
@@ -1789,6 +1845,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     document.getElementById('fetchBtn').addEventListener('click', () => fetchRace());
+
+    document.getElementById('refreshRaceBtn').addEventListener('click', () => {
+      document.getElementById('refreshRaceBtn').classList.add('hidden');
+      fetchRace(true);
+    });
 
     document.getElementById('parseBtn').addEventListener('click', async () => {
       const text = document.getElementById('pasteText').value.trim();
