@@ -811,7 +811,9 @@ def api_deadlines():
 
 @app.post("/api/race/predict-pre")
 def api_predict_pre_race():
-    payload = request.get_json(silent=True)
+    return pre_race_prediction(request.get_json(silent=True))
+
+def pre_race_prediction(payload):
     error = "展示前予想には6艇分の級別・勝率・モーター2連率・平均ST・F情報が必要です。"
     if not isinstance(payload, dict):
         return jsonify({"error": error}), 400
@@ -853,7 +855,14 @@ def api_current_race():
         return jsonify({"error": "開催場・レース番号を確認してください。"}), 400
     identity = {"hiduke": datetime.now(JST).strftime("%Y%m%d"), "place_no": int(code), "race_no": race}
     try:
-        return jsonify(get_verified_race(identity, roster_only=True) if payload.get("rosterOnly") is True else get_verified_race(identity))
+        if payload.get("rosterOnly") is not True:
+            return jsonify(get_verified_race(identity))
+        result = get_verified_race(identity, roster_only=True)
+        if not result["missing"] and not all(b.get("exTime") is not None for b in result["boats"]):
+            preview = pre_race_prediction({"boats": result["boats"], "env": payload.get("env")})
+            if preview.status_code == 200:
+                result["previewPrediction"] = preview.get_json()
+        return jsonify(result)
     except (ValueError, requests.RequestException) as exc:
         return jsonify({"error": fetch_error(exc)}), 502
 
@@ -1801,7 +1810,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       fillTripleBox(box, merged, !entry.omega);
     }
 
-    async function runPredict(saveIdentity = null, previewOnly = false) {
+    function readPredictionEnv() {
+      return {
+        venueType: document.getElementById('venueType').value,
+        windDir: document.getElementById('windDir').value,
+        windSpeed: Number(document.getElementById('windSpeed').value) || 0,
+        waveHeight: 1
+      };
+    }
+
+    async function runPredict(saveIdentity = null, previewOnly = false, preview = null) {
       const id = ++predictAttempt;
       const phase = activePredictionPhase();
       const preExhibition = phase === 'pre';
@@ -1828,13 +1846,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       }
       if (!data) {
-        const env = {
-          venueType: document.getElementById('venueType').value,
-          windDir: document.getElementById('windDir').value,
-          windSpeed: Number(document.getElementById('windSpeed').value) || 0,
-          waveHeight: 1
-        };
+        const env = readPredictionEnv();
         try {
+          if (preview?.data && preview.key === JSON.stringify(env) && preExhibition) {
+            data = preview.data;
+          } else {
           const res = await fetch(preExhibition ? '/api/race/predict-pre' : '/api/predict', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1842,6 +1858,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           });
           data = await res.json();
           if (!res.ok || data.error) throw new Error(data.error || '予想計算に失敗しました');
+          }
         } catch (err) {
           if (id === predictAttempt) clearPrediction(preExhibition && err.message.includes('6艇分') ? err.message : '予想を更新できませんでした');
           return;
@@ -1902,9 +1919,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (automatic) {
           // Preview only. A prediction is saved by the existing complete-data path below.
           try {
+            const env = readPredictionEnv();
             const early = await fetch('/api/race/current', {
               method: 'POST', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ venue, race, rosterOnly: true }),
+              body: JSON.stringify({ venue, race, rosterOnly: true, env }),
               signal: controller.signal
             });
             const pre = early.ok ? await readJsonResponse(early) : null;
@@ -1916,7 +1934,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               renderBoatInputs();
               showedRoster = true;
               status.textContent = `${selectedVenue.name} ${race}R：出走表を先に表示（展示の取得中）`;
-              if (activePredictionPhase() === "pre") void runPredict(null, true);
+              if (activePredictionPhase() === "pre") void runPredict(null, true, {key:JSON.stringify(env), data:pre.previewPrediction});
             }
           } catch {
             if (!current()) return;
