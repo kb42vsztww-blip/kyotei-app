@@ -1281,6 +1281,11 @@ _NATIVE_LIST = """SELECT record FROM (
   FROM kyotei_cloud_first ORDER BY race_date,venue,race_no,phase,saved_at
 ) firsts ORDER BY saved_at DESC LIMIT %s"""
 
+_NATIVE_DAY_LIST = """SELECT DISTINCT ON (venue,race_no,phase) record
+FROM kyotei_cloud_first WHERE race_date=%s AND phase=%s
+ORDER BY venue,race_no,phase,saved_at ASC"""
+
+
 def safe_native_display(row):
     if not valid_native_record(row):
         return None
@@ -1402,6 +1407,12 @@ def api_cloud_history_get():
                 day,venue,race,phase=match.groups()
                 iso=datetime.strptime(day,"%Y%m%d").date().isoformat()
                 data=connection.execute(_NATIVE_SELECT,(iso,venue,int(race),phase)).fetchall()
+            elif "day" in request.args:
+                day, phase = request.args.get("day"), request.args.get("phase")
+                if not re.fullmatch(r"20[0-9]{6}", day or "") or phase not in ("pre", "post"):
+                    return jsonify({"error":"日付と予想区分を確認してください"}),400
+                iso=datetime.strptime(day,"%Y%m%d").date().isoformat()
+                data=connection.execute(_NATIVE_DAY_LIST,(iso,phase)).fetchall()
             else:
                 limit=max(1,min(10000,int(request.args.get("limit","31"))))
                 data=connection.execute(_NATIVE_LIST,(limit,)).fetchall()
@@ -2559,6 +2570,54 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const allResults = document.getElementById('allRaceResults');
     let batch = null;
     let batchRunning = false;
+    const batchCache = new Map();
+    const batchKey = (day, phase) => day + ':' + phase;
+    const batchStorageKey = (day, phase) => 'kyotei-cloud-batch-ready-v1:' + batchKey(day, phase);
+
+    function validBatchCombos(combos, phase) {
+      return Array.isArray(combos) && combos.length === (phase === 'pre' ? 12 : 6) &&
+        new Set(combos.map(c => c?.key)).size === combos.length &&
+        combos.every(c => c && /^[1-6]-[1-6]-[1-6]$/.test(c.key) &&
+          new Set(c.key.split('-')).size === 3 && Number.isFinite(c.prob) && c.prob >= 0 && c.prob <= 100);
+    }
+
+    function saveBatchReady(state) {
+      const ready = state.rows.filter(row => row.status === 'ready' && validBatchCombos(row.combos,state.phase))
+        .map(row => ({venue:row.venue,race:row.race,combos:row.combos}));
+      try { localStorage.setItem(batchStorageKey(state.day,state.phase), JSON.stringify(ready)); } catch {}
+    }
+
+    async function restoreBatchReady(state) {
+      const records = new Map();
+      const set = row => {
+        if (row && validBatchCombos(row.combos,state.phase)) records.set(row.venue + ':' + row.race, row.combos);
+      };
+      try {
+        const cached = JSON.parse(localStorage.getItem(batchStorageKey(state.day,state.phase)) || '[]');
+        if (Array.isArray(cached)) cached.forEach(set);
+      } catch {}
+      if (state.phase === 'pre') {
+        // Query this date and phase once, rather than sending a prediction request for every saved race.
+        if (cloudHistoryEnabled) {
+          const saved = await cloudRead('day=' + encodeURIComponent(state.day) + '&phase=pre');
+          saved.filter(row => row.day === state.day && row.phase === 'pre').forEach(set);
+        }
+        try {
+          const local = await readPredictions(Number.MAX_SAFE_INTEGER);
+          local.filter(row => row.day === state.day && row.phase === 'pre' &&
+            (!cloudHistoryEnabled || records.has(row.venue + ':' + row.race))).forEach(set);
+        } catch {}
+      }
+      for (const row of state.rows) {
+        const combos = records.get(row.venue + ':' + row.race);
+        if (combos && row.status !== 'ready') {
+          row.status = 'ready';
+          row.combos = combos;
+          drawBatchRow(row,state.phase);
+        }
+      }
+      saveBatchReady(state);
+    }
 
     function batchPointCount(phase) {
       const selected = Number(preBatchCount.value);
@@ -2613,6 +2672,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     function prepareBatch(schedule, phase) {
       allResults.replaceChildren();
       const rows = [];
+      const groups = [];
       for (const venue of schedule.venues) {
         const group = document.createElement('details');
         group.className = 'border border-sky-100 rounded-lg p-2 text-xs';
@@ -2630,8 +2690,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           rows.push({ venue: venue.code, race, status: 'pending', line, comboLine });
         }
         allResults.appendChild(group);
+        groups.push(group);
       }
-      return { day: schedule.day, phase, rows };
+      return { day: schedule.day, phase, rows, groups };
     }
 
     async function readJsonResponse(res) {
@@ -2656,18 +2717,38 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       retryBtn.classList.add('hidden');
       try {
         if (!retryOnly) {
-          allStatus.textContent = '公式の開催一覧を確認中…';
-          const res = await fetch('/api/today' + (targetDay ? '?day='+encodeURIComponent(targetDay) : ''), { cache: 'no-store' });
-          const data = await readJsonResponse(res);
-          if (!res.ok) throw new Error(data.error);
-          batch = prepareBatch(data, phase);
+          const day = targetDay || jstDate();
+          const key = batchKey(day,phase);
+          const previous = batchCache.get(key);
+          if (previous) {
+            batch = previous;
+            allResults.replaceChildren(...batch.groups);
+            batch.rows.forEach(row => { if(row.status === 'ready') drawBatchRow(row,batch.phase); });
+          } else {
+            allStatus.textContent = '公式の開催一覧を確認中…';
+            const res = await fetch('/api/today' + (targetDay ? '?day='+encodeURIComponent(targetDay) : ''), { cache: 'no-store' });
+            const data = await readJsonResponse(res);
+            if (!res.ok) throw new Error(data.error);
+            if (data.day !== day) throw new Error('日付が変わりました。再度押してください。');
+            batch = prepareBatch(data, phase);
+            batchCache.set(key,batch);
+          }
         }
         if (!batch) return;
+        if (batch.day !== jstDate() && !(batch.phase==='pre' && batch.day===nextJstDay())) {
+          throw new Error('日付が変わりました。本日または明日の一括ボタンを押してください。');
+        }
+        // Keep the completed rows visible, including after switching phase or reloading.
+        allStatus.textContent = '保存済み予想を確認中…';
+        if (!batch.restored) {
+          await restoreBatchReady(batch);
+          batch.restored = true;
+        }
         await loadImported(batch.day);
         const queue = batch.rows.filter(row => row.status !== 'ready');
         const count = () => batch.rows.filter(row => row.status === 'ready').length;
         for (const [i, row] of queue.entries()) {
-          allStatus.textContent = batch.day + (batch.phase === 'pre' ? ' 展示前：' : '：') + (i + 1) + '/' + queue.length + '件を確認中（予想 ' + count() + '/' + batch.rows.length + '件）';
+          allStatus.textContent = batch.day + (batch.phase === 'pre' ? ' 展示前：' : '：') + '未取得分 ' + (i + 1) + '/' + queue.length + '件を確認中（予想 ' + count() + '/' + batch.rows.length + '件）';
           try {
             const res = await fetch('/api/today/predict', {
               method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -2677,6 +2758,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const data = await readJsonResponse(res);
             if (res.status === 409) throw Object.assign(new Error(data.error), { dayChanged: true });
             if (!res.ok) throw new Error(data.error || '取得できませんでした');
+            if (data.status === 'ready' && !validBatchCombos(data.combos,batch.phase)) throw new Error('予想データ不足');
             row.status = data.status;
             row.combos = data.status === 'ready' ? data.combos : [];
             row.reason = data.reason;
@@ -2693,6 +2775,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               } catch {} // durable server record is already confirmed
             }
             drawBatchRow(row, batch.phase);
+            if (row.status === 'ready') saveBatchReady(batch);
           } catch (err) {
             if (err.dayChanged) throw err;
             row.status = 'error';
