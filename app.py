@@ -4,13 +4,14 @@ import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
-from threading import Lock
+from threading import Condition, Lock
+from contextlib import contextmanager
 from typing import Any, Dict, List
 from urllib.parse import parse_qs, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
-from flask import Flask, jsonify, render_template_string, request
+from flask import Flask, has_request_context, jsonify, render_template_string, request
 
 app = Flask(__name__)
 
@@ -18,6 +19,55 @@ app = Flask(__name__)
 _FETCH_CACHE: Dict[tuple, Dict[str, Any]] = {}
 CACHE_TTL_SECONDS = 300
 REQUEST_TIMEOUT = 10
+
+# Upstream requests remain single-flight. Individual screens may pass waiting
+# batch/deadline lookups, but never interrupt an already-running HTTP request.
+class UpstreamQueue:
+    def __init__(self):
+        self.changed = Condition()
+        self.active = False
+        self.foreground = 0
+        self.background = 0
+
+    @contextmanager
+    def turn(self, priority):
+        with self.changed:
+            attr = "foreground" if priority else "background"
+            setattr(self, attr, getattr(self, attr) + 1)
+            try:
+                self.changed.wait_for(lambda: not self.active and (priority or self.foreground == 0))
+                self.active = True
+            finally:
+                setattr(self, attr, getattr(self, attr) - 1)
+        try:
+            yield
+        finally:
+            with self.changed:
+                self.active = False
+                self.changed.notify_all()
+
+
+_UPSTREAM_QUEUE = UpstreamQueue()
+_CACHE_LOCK = Lock()
+_SCHEDULE_LOCK = Lock()
+
+
+def upstream_turn():
+    priority = has_request_context() and request.path in ("/api/race/current", "/api/fetch")
+    return _UPSTREAM_QUEUE.turn(priority)
+
+
+def recent_cache(cache, key, ttl, clock):
+    with _CACHE_LOCK:
+        entry = cache.get(key)
+        return entry if entry and clock() - entry[0] < ttl else None
+
+
+def put_cache(cache, key, entry, limit=200):
+    with _CACHE_LOCK:
+        if key not in cache and len(cache) >= limit:
+            cache.pop(next(iter(cache)), None)
+        cache[key] = entry
 
 # 閲覧キー（VIEW_KEY）と送り込みキー（PUSH_KEY）は環境変数から読む。
 # コード内には書かない。VIEW_KEY 未設定なら閲覧は今まで通り鍵なし。
@@ -425,13 +475,14 @@ def fetch_biyori_race(identity, roster_only=False):
     # Requests go only to fixed, public endpoints; pasted URLs are not fetched.
     with requests.Session() as session:
         def send(method, path, **kwargs):
-            response = session.request(method, BIYORI_ORIGIN + path,
-                                       timeout=REQUEST_TIMEOUT, allow_redirects=False, **kwargs)
+            with upstream_turn():
+                response = session.request(method, BIYORI_ORIGIN + path,
+                                           timeout=REQUEST_TIMEOUT, allow_redirects=False, **kwargs)
             if response.status_code != 200:
                 raise ValueError(f"競艇日和の応答を取得できません（HTTP {response.status_code}）。")
             return response
-        cached = _PREVIEW_ROSTER_CACHE.get(key)
-        if cached and time.monotonic() - cached[0] < 30:
+        cached = recent_cache(_PREVIEW_ROSTER_CACHE, key, 30, time.monotonic)
+        if cached:
             roster = cached[1]
         else:
             html = send("GET", "/race_shusso.php", params={**identity, "slider": 0})
@@ -450,9 +501,7 @@ def fetch_biyori_race(identity, roster_only=False):
             roster = result.get("race_list") if isinstance(result, dict) else None
             race_rows(roster, identity)
             if roster_only:
-                if len(_PREVIEW_ROSTER_CACHE) >= 200:
-                    _PREVIEW_ROSTER_CACHE.pop(next(iter(_PREVIEW_ROSTER_CACHE)), None)
-                _PREVIEW_ROSTER_CACHE[key] = (time.monotonic(), roster)
+                put_cache(_PREVIEW_ROSTER_CACHE, key, (time.monotonic(), roster))
         exhibition = None
         if not roster_only:
             try:
@@ -490,6 +539,11 @@ SCHEDULE_TTL_SECONDS = 1800
 
 
 def today_schedule():
+    with _SCHEDULE_LOCK:
+        return _today_schedule_locked()
+
+
+def _today_schedule_locked():
     day = datetime.now(JST).strftime("%Y%m%d")
     now = time.monotonic()
     if _SCHEDULE_CACHE.get("day") == day and now - _SCHEDULE_CACHE["ts"] < SCHEDULE_TTL_SECONDS:
@@ -498,7 +552,8 @@ def today_schedule():
     last_error = None
     for _attempt in range(3):
         try:
-            response = requests.get(BOATRACE_INDEX, params={"hd": day}, timeout=REQUEST_TIMEOUT)
+            with upstream_turn():
+                response = requests.get(BOATRACE_INDEX, params={"hd": day}, timeout=REQUEST_TIMEOUT)
             response.raise_for_status()
             break
         except requests.RequestException as exc:
@@ -547,7 +602,7 @@ def remember_deadlines(html, identity):
 def official_html(page, identity):
     global _official_next
     query = {"hd": identity["hiduke"], "jcd": f"{identity['place_no']:02d}", "rno": identity["race_no"]}
-    with _OFFICIAL_LOCK:
+    with upstream_turn(), _OFFICIAL_LOCK:
         delay = _official_next - time.monotonic()
         if delay > 2:
             raise ValueError("公式の取得を一時停止しています。")
@@ -633,15 +688,13 @@ def official_fill(boats, identity, roster_only=False):
     if not boats or any(b[k] is None for b in boats for k in ROSTER_FIELDS):
         try:
             key = tuple(identity[k] for k in ("hiduke", "place_no", "race_no"))
-            stored = _PREVIEW_OFFICIAL_CACHE.get(key)
-            if stored and time.monotonic() - stored[0] < 30:
+            stored = recent_cache(_PREVIEW_OFFICIAL_CACHE, key, 30, time.monotonic)
+            if stored:
                 official = [dict(row) for row in stored[1]]
             else:
                 official = official_get("racelist", identity)
                 if roster_only:
-                    if len(_PREVIEW_OFFICIAL_CACHE) >= 200:
-                        _PREVIEW_OFFICIAL_CACHE.pop(next(iter(_PREVIEW_OFFICIAL_CACHE)), None)
-                    _PREVIEW_OFFICIAL_CACHE[key] = (time.monotonic(), [dict(row) for row in official])
+                    put_cache(_PREVIEW_OFFICIAL_CACHE, key, (time.monotonic(), [dict(row) for row in official]))
         except (ValueError, requests.RequestException):
             official = None
         if official and not boats:
@@ -693,7 +746,8 @@ def get_verified_race(identity, prefer="official", roster_only=False):
     fields = ROSTER_FIELDS if roster_only else AUTO_FIELDS
     key = tuple(identity[k] for k in ("hiduke", "place_no", "race_no")) + (prefer,)
     now = time.time()
-    cached = _FETCH_CACHE.get(key)
+    with _CACHE_LOCK:
+        cached = _FETCH_CACHE.get(key)
     if cached and now - cached["ts"] < CACHE_TTL_SECONDS:
         return {**cached["data"], "cached": True}
     if prefer == "biyori":
@@ -723,9 +777,7 @@ def get_verified_race(identity, prefer="official", roster_only=False):
             "boats": [{k: v for k, v in b.items() if k != "_player"} for b in boats],
             "missing": missing, "source": source}
     if not roster_only and not missing:
-        if len(_FETCH_CACHE) >= 200:
-            _FETCH_CACHE.pop(next(iter(_FETCH_CACHE)), None)
-        _FETCH_CACHE[key] = {"ts": time.time(), "data": data}
+        put_cache(_FETCH_CACHE, key, {"ts": time.time(), "data": data})
     return {**data, "cached": False}
 
 
