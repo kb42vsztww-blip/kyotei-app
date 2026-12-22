@@ -538,16 +538,17 @@ def daily_codes(html, day):
 SCHEDULE_TTL_SECONDS = 1800
 
 
-def today_schedule():
+def today_schedule(day=None):
     with _SCHEDULE_LOCK:
-        return _today_schedule_locked()
+        return _today_schedule_locked(day)
 
 
-def _today_schedule_locked():
-    day = datetime.now(JST).strftime("%Y%m%d")
+def _today_schedule_locked(day=None):
+    day = day or datetime.now(JST).strftime("%Y%m%d")
     now = time.monotonic()
-    if _SCHEDULE_CACHE.get("day") == day and now - _SCHEDULE_CACHE["ts"] < SCHEDULE_TTL_SECONDS:
-        return _SCHEDULE_CACHE["data"]
+    cached = _SCHEDULE_CACHE.get(day)
+    if cached and now - cached["ts"] < SCHEDULE_TTL_SECONDS:
+        return cached["data"]
     response = None
     last_error = None
     for _attempt in range(3):
@@ -564,7 +565,10 @@ def _today_schedule_locked():
         raise last_error
     codes = daily_codes(response.content, day)
     data = {"day": day, "venues": [v for v in VENUES if v["code"] in codes]}
-    _SCHEDULE_CACHE.update(day=day, ts=now, data=data)
+    _SCHEDULE_CACHE[day] = {"ts": now, "data": data}
+    for old_day in list(_SCHEDULE_CACHE):
+        if old_day != day and now - _SCHEDULE_CACHE[old_day]["ts"] >= SCHEDULE_TTL_SECONDS:
+            _SCHEDULE_CACHE.pop(old_day, None)
     return data
 
 
@@ -790,10 +794,18 @@ def fetch_error(exc):
     return message if any("\u3000" <= c <= "\u9fff" for c in message) else "出走表を確認できず、未取得です。"
 
 
+def allowed_pre_day(day):
+    now = datetime.now(JST).date()
+    return day in (now.strftime("%Y%m%d"), (now + timedelta(days=1)).strftime("%Y%m%d"))
+
+
 @app.get("/api/today")
 def api_today():
+    day = request.args.get("day")
+    if day is not None and not allowed_pre_day(day):
+        return jsonify({"error": "本日または翌日を指定してください。"}), 400
     try:
-        return jsonify(today_schedule())
+        return jsonify(today_schedule(day) if day else today_schedule())
     except (ValueError, requests.RequestException):
         return jsonify({"error": "公式の開催一覧を取得できませんでした。"}), 502
 
@@ -806,26 +818,26 @@ def api_today_predict():
     code, race = payload.get("venue"), payload.get("race")
     if not isinstance(code, str) or not re.fullmatch(r"(?:0[1-9]|1[0-9]|2[0-4])", code) or type(race) is not int or not 1 <= race <= 12:
         return jsonify({"error": "開催場とレース番号を確認してください。"}), 400
+    is_pre = payload.get("phase") == "pre"
+    day = payload.get("day")
+    if is_pre and not allowed_pre_day(day):
+        return jsonify({"error": "本日または翌日を指定してください。"}), 409
     try:
-        schedule = today_schedule()
+        schedule = today_schedule(day) if is_pre else today_schedule()
     except (ValueError, requests.RequestException):
         return jsonify({"error": "公式の開催一覧を取得できませんでした。"}), 502
-    if payload.get("day") != schedule["day"]:
+    if day != schedule["day"]:
         return jsonify({"error": "日付が変わりました。開催一覧の取得からやり直してください。"}), 409
     venue = next((v for v in schedule["venues"] if v["code"] == code), None)
     if venue is None:
-        return jsonify({"error": "本日の開催一覧にない場です。"}), 404
+        return jsonify({"error": "指定日の開催一覧にない場です。"}), 404
+    identity = {"hiduke": schedule["day"], "place_no": int(code), "race_no": race}
+    if is_pre:
+        return batch_pre_prediction(identity, venue)
     try:
-        data = get_verified_race({"hiduke": schedule["day"], "place_no": int(code), "race_no": race},
-                                 prefer="biyori" if payload.get("phase") == "pre" else "official")
+        data = get_verified_race(identity, prefer="official")
     except (ValueError, requests.RequestException) as exc:
         return jsonify({"error": fetch_error(exc)}), 502
-    if payload.get("phase") == "pre":
-        if any(b[k] is None for b in data["boats"] for k in ROSTER_FIELDS):
-            return jsonify({"status": "waiting", "reason": "出走表の項目が未取得"})
-        env = {"venueType": venue["type"], "windDir": "calm", "windSpeed": 0, "waveHeight": 1}
-        prediction = score_boats(data["boats"], env, DEFAULT_WEIGHTS, pre_exhibition=True)
-        return jsonify({"status": "ready", "combos": prediction["combos"][:12]})
     if data["missing"]:
         roster_fields = ("grade", "winRate", "motor", "st", "f")
         missing = any(b[k] is None for b in data["boats"] for k in roster_fields)
@@ -1268,7 +1280,85 @@ def safe_native_display(row):
             out["ranked"]=clean
             style=row.get("likelyStyle")
             out["likelyStyle"]=style if isinstance(style,str) and re.fullmatch(r"[1-6]コース [ぁ-んァ-ヶ一-龯 /（）]+",style) else ""
+    if row.get("phase") == "pre":
+        roster = safe_pre_roster(row)
+        if roster:
+            out["roster"] = roster
     return out
+
+def safe_pre_roster(row):
+    roster = row.get("roster")
+    if not isinstance(roster, list) or len(roster) != 6 or not all(isinstance(b, dict) for b in roster):
+        return None
+    if {b.get("id") for b in roster if type(b.get("id")) is int} != set(range(1,7)):
+        return None
+    clean = []
+    for b in roster:
+        if not isinstance(b.get("grade"),str) or b["grade"] not in GRADE_BONUS or type(b.get("f")) is not bool:
+            return None
+        out = {"id": b["id"], "label": str(b["id"]) + "号艇", "grade": b["grade"],
+               "f": b["f"], "exTime": None}
+        for k, lo, hi in (("winRate",0,10),("motor",0,100),("st",.01,.99)):
+            val = b.get(k)
+            if type(val) not in (float,int) or not math.isfinite(val) or not lo <= val <= hi:
+                return None
+            out[k] = val
+        name = b.get("racerName")
+        out["racerName"] = name[:80] if isinstance(name,str) else ""
+        clean.append(out)
+    return sorted(clean,key=lambda b:b["id"])
+
+
+def read_first_pre(connection, day, code, race):
+    iso = datetime.strptime(day,"%Y%m%d").date().isoformat()
+    raw = connection.execute(_NATIVE_SELECT,(iso,code,race,"pre")).fetchone()
+    if not raw:
+        return None
+    record = safe_native_display(raw[0])
+    if record and len(record["combos"]) == 12:
+        return record
+    return None
+
+
+def batch_pre_prediction(identity, venue):
+    day, code, race = identity["hiduke"], venue["code"], identity["race_no"]
+    if _DATABASE_URL:
+        try:
+            with connect_import_storage() as connection:
+                existing = read_first_pre(connection,day,code,race)
+            if existing:
+                return jsonify({"status":"ready","combos":existing["combos"],"saved":True,"record":existing})
+        except Exception:
+            return jsonify({"error":"保存済み予想の確認に失敗しました。再試行してください。"}),503
+    try:
+        data = get_verified_race(identity,prefer="biyori",roster_only=True)
+    except (ValueError,requests.RequestException) as exc:
+        return jsonify({"error":fetch_error(exc)}),502
+    roster = safe_pre_roster({"roster":data["boats"]})
+    if roster is None:
+        return jsonify({"status":"waiting","reason":"出走表の項目が未取得"})
+    env = {"venueType":venue["type"],"windDir":"calm","windSpeed":0,"waveHeight":1}
+    prediction = score_boats(roster,env,DEFAULT_WEIGHTS,pre_exhibition=True)
+    record = {"day":day,"venue":code,"race":race,"venueName":venue["name"],"phase":"pre",
+              "key":f"{day}:{code}:{race}:pre","savedAt":datetime.now(timezone.utc).isoformat(),
+              "combos":[{"key":c["key"],"prob":c["prob"]} for c in prediction["combos"][:12]],
+              "ranked":prediction["ranked"],"likelyStyle":prediction["likelyStyle"],"roster":roster}
+    if not _DATABASE_URL:
+        return jsonify({"status":"ready","combos":record["combos"],"saved":False,"record":record})
+    try:
+        with connect_import_storage() as connection:
+            # Atomic serialization for the nightly batch; never overwrite an earlier record.
+            connection.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",(record["key"],))
+            existing = read_first_pre(connection,day,code,race)
+            if existing:
+                record = existing
+            else:
+                save_native(connection,[record])
+        display = safe_native_display(record)
+        return jsonify({"status":"ready","combos":display["combos"],"saved":True,"record":display})
+    except Exception:
+        return jsonify({"error":"展示前予想の保存に失敗しました。再試行してください。"}),503
+
 
 @app.get("/api/history/cloud")
 def api_cloud_history_get():
@@ -1394,6 +1484,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <p class="text-xs text-slate-600">開催場ごとに1〜12R。展示未取得は予想を出さず、取れた順に表示します。締切後の結果は参考用です。</p>
       <div class="flex flex-wrap items-center gap-2">
         <button id="allPreRaceBtn" type="button" class="px-3 py-2 rounded-lg bg-sky-700 text-white text-sm font-bold disabled:opacity-50">本日の展示前を一括予想</button>
+        <button id="nextPreRaceBtn" type="button" class="px-3 py-2 rounded-lg bg-sky-700 text-white text-sm font-bold disabled:opacity-50">明日の展示前を一括予想・保存</button>
         <label class="text-xs font-bold text-sky-900">
           一括展示前の点数
           <select id="batchPrePointCount" class="border rounded px-2 py-1">
@@ -1405,14 +1496,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </select>
         </label>
       </div>
-      <p class="text-xs text-slate-600">展示前の一括予想は展示タイムを使いません。点数は再取得せずに切り替えられます。</p>
+      <p class="text-xs text-slate-600">展示前の一括予想は展示タイムを使いません。翌日分は出走表の公開後に保存し、当日の個別画面に反映します。取得できたレースから保存。未公開分は後から再確認できます。点数は再取得せず切り替えられます。</p>
       <p id="allRaceStatus" class="text-xs font-bold text-sky-900" role="status"></p>
       <div id="allRaceResults" class="space-y-2"></div>
     </section>
 
     <details id="predictionHistory" class="bg-white rounded-xl border border-sky-200 p-3 text-xs">
       <summary class="cursor-pointer font-bold">保存した予想</summary>
-      <p class="my-2 text-slate-600">個別レースの初回予想です。公式結果・的中表示は含みません。</p><p id="cloudHistoryStatus" class="text-xs text-slate-600"></p>
+      <p class="my-2 text-slate-600">個別・一括の初回予想です。公式結果・的中表示は含みません。</p><p id="cloudHistoryStatus" class="text-xs text-slate-600"></p>
       <div id="historyList">読み込み中…</div>
       <button type="button" id="historyMore" class="hidden mt-2 px-2 py-1 rounded border border-sky-300">さらに表示</button>
     </details>
@@ -1588,10 +1679,25 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     async function openSelectedRace() {
-      const venue = selectedVenue.code, race = selectedRace;
-      let snap = null;
-      try { snap = await getSnapshot([jstDate(), venue, race].join(':')); } catch {}
-      if (selectedVenue?.code !== venue || selectedRace !== race) return;
+      const venue = selectedVenue.code, race = selectedRace, day = jstDate(), attempt = fetchAttempt;
+      const current = () => attempt === fetchAttempt && selectedVenue?.code === venue && selectedRace === race &&
+        !document.getElementById('raceView').classList.contains('hidden');
+      let snap = null, pre = null;
+      try { snap = await getSnapshot([day, venue, race].join(':')); } catch {}
+      if (!current()) return;
+      try {
+        const key = [day, venue, race, 'pre'].join(':');
+        pre = await getFirstPrediction(key);
+        if (!pre && cloudHistoryEnabled) {
+          const records = await cloudRead('raceKey='+encodeURIComponent(key));
+          pre = records.find(r=>r.key===key) || null;
+          if (pre) await addFirstPrediction(pre);
+        }
+      } catch {}
+      if (!current()) return;
+      if ((!snap || !Array.isArray(snap.boats) || snap.boats.length !== 6) && pre?.roster?.length===6) {
+        snap = {day, venue, race, venueName:selectedVenue.name, raceName:day+' '+selectedVenue.name+' '+race+'R', boats:pre.roster, fromPre:true};
+      }
       if (!snap || !Array.isArray(snap.boats) || snap.boats.length !== 6) {
         switchTimer = setTimeout(() => fetchRace(true), 180);
         return;
@@ -1603,14 +1709,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       renderBoatInputs();
       const status = document.getElementById('fetchStatus');
       status.classList.remove('hidden');
-      status.textContent = `${snap.raceName || (selectedVenue.name + ' ' + race + 'R')}：保存したデータを表示しています。`;
+      status.textContent = `${snap.raceName || (selectedVenue.name + ' ' + race + 'R')}：${snap.fromPre ? '保存済み展示前予想を表示（展示後データを確認中）' : '保存したデータを表示しています。'}`;
       document.getElementById('refreshRaceBtn').classList.remove('hidden');
       await runPredict({ day: snap.day, venue, race, venueName: selectedVenue.name });
       const exhibitionComplete = boats.length === 6 && boats.every(b => b.exTime != null);
-      if (selectedVenue?.code === venue && selectedRace === race &&
-          !document.getElementById('raceView').classList.contains('hidden')) {
+      if (current()) {
         if (exhibitionComplete) void loadRaceSchedule();
-        else switchTimer = setTimeout(() => fetchRace(true), 180);
+        else switchTimer = setTimeout(() => fetchRace(true, !!snap.fromPre), 180);
       }
     }
 
@@ -2282,7 +2387,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     document.getElementById('backBtn').addEventListener('click', showVenues);
-    async function fetchRace(automatic = false) {
+    async function fetchRace(automatic = false, savedRoster = false) {
       invalidateRaceRequests();
       const id = fetchAttempt, venue = selectedVenue.code, race = selectedRace;
       const current = () => id === fetchAttempt && selectedVenue?.code === venue && selectedRace === race;
@@ -2292,9 +2397,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const status = document.getElementById('fetchStatus');
       status.classList.remove('hidden');
       status.textContent = `${selectedVenue.name} ${race}R：取得中…`;
-      let showedRoster = false;
+      let showedRoster = savedRoster;
       try {
-        if (automatic) {
+        if (automatic && !savedRoster) {
           // Preview only. A prediction is saved by the existing complete-data path below.
           try {
             const env = readPredictionEnv();
@@ -2405,6 +2510,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     const allBtn = document.getElementById('allRaceBtn');
     const preBatchBtn = document.getElementById('allPreRaceBtn');
+    const nextPreBtn = document.getElementById('nextPreRaceBtn');
     const preBatchCount = document.getElementById('batchPrePointCount');
     const retryBtn = document.getElementById('retryRaceBtn');
     const allStatus = document.getElementById('allRaceStatus');
@@ -2490,15 +2596,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
-    async function runBatch(retryOnly = false, phase = "post") {
+    function nextJstDay() {
+      const today = jstDate();
+      const date = new Date(Date.UTC(Number(today.slice(0,4)),Number(today.slice(4,6))-1,Number(today.slice(6,8))+1));
+      return date.toISOString().slice(0,10).replaceAll('-','');
+    }
+
+    async function runBatch(retryOnly = false, phase = "post", targetDay = null) {
       if (batchRunning) return;
       batchRunning = true;
-      allBtn.disabled = preBatchBtn.disabled = retryBtn.disabled = true;
+      allBtn.disabled = preBatchBtn.disabled = nextPreBtn.disabled = retryBtn.disabled = true;
       retryBtn.classList.add('hidden');
       try {
         if (!retryOnly) {
           allStatus.textContent = '公式の開催一覧を確認中…';
-          const res = await fetch('/api/today', { cache: 'no-store' });
+          const res = await fetch('/api/today' + (targetDay ? '?day='+encodeURIComponent(targetDay) : ''), { cache: 'no-store' });
           const data = await readJsonResponse(res);
           if (!res.ok) throw new Error(data.error);
           batch = prepareBatch(data, phase);
@@ -2521,6 +2633,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             row.status = data.status;
             row.combos = data.status === 'ready' ? data.combos : [];
             row.reason = data.reason;
+            if (data.status==='ready' && batch.phase==='pre') {
+              if (!data.record || (cloudHistoryEnabled && !data.saved)) throw new Error('クラウド保存未確認');
+              const record = data.record;
+              try {
+                const existing = await getFirstPrediction(record.key);
+                if (!existing) await addFirstPrediction(record);
+                else if (existing.combos?.length===12 &&
+                         JSON.stringify(existing.combos.map(c=>c.key))!==JSON.stringify(record.combos.map(c=>c.key))) {
+                  row.combos = existing.combos; // existing browser initial picks remain authoritative here
+                }
+              } catch {} // durable server record is already confirmed
+            }
             drawBatchRow(row, batch.phase);
           } catch (err) {
             if (err.dayChanged) throw err;
@@ -2530,18 +2654,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         const waiting = batch.rows.filter(row => row.status === 'waiting').length;
         const errors = batch.rows.filter(row => row.status === 'error').length;
-        allStatus.textContent = batch.day + (batch.phase === 'pre' ? ' 展示前：予想 ' : '：予想 ') + count() + '/' + batch.rows.length + '件、データ不足 ' + waiting + '件、取得失敗 ' + errors + '件';
+        allStatus.textContent = batch.day + (batch.phase === 'pre' ? ' 展示前：予想 ' : '：予想 ') + count() + '/' + batch.rows.length + (batch.phase==='pre' && cloudHistoryEnabled ? '件保存済み' : '件') + '、データ不足 ' + waiting + '件、取得失敗 ' + errors + '件';
       } catch (err) {
         allStatus.textContent = err.message || '開催一覧を取得できませんでした。';
       } finally {
         batchRunning = false;
-        allBtn.disabled = preBatchBtn.disabled = retryBtn.disabled = false;
+        allBtn.disabled = preBatchBtn.disabled = nextPreBtn.disabled = retryBtn.disabled = false;
         if (batch?.rows.some(row => row.status !== 'ready')) retryBtn.classList.remove('hidden');
       }
     }
 
     allBtn.addEventListener('click', () => runBatch());
     preBatchBtn.addEventListener('click', () => runBatch(false, 'pre'));
+    nextPreBtn.addEventListener('click', () => runBatch(false, 'pre', nextJstDay()));
     preBatchCount.addEventListener('change', () => {
       if (batch?.phase === 'pre') {
         batch.rows.filter(row => row.status === 'ready').forEach(row => drawBatchRow(row, 'pre'));
