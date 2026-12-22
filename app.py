@@ -418,7 +418,10 @@ def import_boats(roster, exhibition, identity):
     return boats
 
 
-def fetch_biyori_race(identity):
+_PREVIEW_ROSTER_CACHE = {}
+
+def fetch_biyori_race(identity, roster_only=False):
+    key = tuple(identity[k] for k in ("hiduke", "place_no", "race_no"))
     # Requests go only to fixed, public endpoints; pasted URLs are not fetched.
     with requests.Session() as session:
         def send(method, path, **kwargs):
@@ -427,26 +430,36 @@ def fetch_biyori_race(identity):
             if response.status_code != 200:
                 raise ValueError(f"競艇日和の応答を取得できません（HTTP {response.status_code}）。")
             return response
-        html = send("GET", "/race_shusso.php", params={**identity, "slider": 0})
-        soup = BeautifulSoup(html.content, "html.parser")
-        fields = {item.get("name"): item.get("value") for item in soup.select("input[name][value]")}
-        if any(fields.get(k) != str(v) for k, v in identity.items()):
-            raise ValueError("取得元の日付・開催場・レースが一致しません。")
-        token = re.search(r'var CSRF_TOKEN\s*=\s*"([^"]+)"', html.text)
-        if not token or not fields.get("race_name") or not fields.get("kaisai_key"):
-            raise ValueError("競艇日和の出走表を確認できません。")
-        body = {**identity, "race_name": fields["race_name"], "kaisai_key": fields["kaisai_key"],
-                "season": 2021, "term": 1, "taikai_count": int(fields.get("taikai_count") or "0"),
-                "group_no": int(fields.get("group_no") or "0"), "type": 0, "grade": 0}
-        result = send("POST", "/request_race_shusso_detail_v4.php",
-                      data={"data": json.dumps(body, ensure_ascii=False), "token": token[1]}).json()
-        roster = result.get("race_list") if isinstance(result, dict) else None
-        race_rows(roster, identity)
-        try:
-            exhibition = send("POST", "/request_chokuzen_info_v2.php",
-                              data={"data": json.dumps(identity)}).json()
-        except (ValueError, requests.RequestException):
-            exhibition = None
+        cached = _PREVIEW_ROSTER_CACHE.get(key)
+        if cached and time.monotonic() - cached[0] < 30:
+            roster = cached[1]
+        else:
+            html = send("GET", "/race_shusso.php", params={**identity, "slider": 0})
+            soup = BeautifulSoup(html.content, "html.parser")
+            fields = {item.get("name"): item.get("value") for item in soup.select("input[name][value]")}
+            if any(fields.get(k) != str(v) for k, v in identity.items()):
+                raise ValueError("取得元の日付・開催場・レースが一致しません。")
+            token = re.search(r'var CSRF_TOKEN\s*=\s*"([^"]+)"', html.text)
+            if not token or not fields.get("race_name") or not fields.get("kaisai_key"):
+                raise ValueError("競艇日和の出走表を確認できません。")
+            body = {**identity, "race_name": fields["race_name"], "kaisai_key": fields["kaisai_key"],
+                    "season": 2021, "term": 1, "taikai_count": int(fields.get("taikai_count") or "0"),
+                    "group_no": int(fields.get("group_no") or "0"), "type": 0, "grade": 0}
+            result = send("POST", "/request_race_shusso_detail_v4.php",
+                          data={"data": json.dumps(body, ensure_ascii=False), "token": token[1]}).json()
+            roster = result.get("race_list") if isinstance(result, dict) else None
+            race_rows(roster, identity)
+            if roster_only:
+                if len(_PREVIEW_ROSTER_CACHE) >= 200:
+                    _PREVIEW_ROSTER_CACHE.pop(next(iter(_PREVIEW_ROSTER_CACHE)), None)
+                _PREVIEW_ROSTER_CACHE[key] = (time.monotonic(), roster)
+        exhibition = None
+        if not roster_only:
+            try:
+                exhibition = send("POST", "/request_chokuzen_info_v2.php",
+                                  data={"data": json.dumps(identity)}).json()
+            except (ValueError, requests.RequestException):
+                exhibition = None
         boats = import_boats(roster, exhibition, identity)
         return [{**boat, "_player": str(row["player_no"])}
                 for boat, row in zip(boats, race_rows(roster, identity))]
@@ -582,12 +595,23 @@ def parse_official(html, page, identity):
     return rows
 
 
-def official_fill(boats, identity):
+_PREVIEW_OFFICIAL_CACHE = {}
+
+def official_fill(boats, identity, roster_only=False):
     boats = [dict(boat) for boat in boats] if boats else None
     used = False
     if not boats or any(b[k] is None for b in boats for k in ROSTER_FIELDS):
         try:
-            official = official_get("racelist", identity)
+            key = tuple(identity[k] for k in ("hiduke", "place_no", "race_no"))
+            stored = _PREVIEW_OFFICIAL_CACHE.get(key)
+            if stored and time.monotonic() - stored[0] < 30:
+                official = [dict(row) for row in stored[1]]
+            else:
+                official = official_get("racelist", identity)
+                if roster_only:
+                    if len(_PREVIEW_OFFICIAL_CACHE) >= 200:
+                        _PREVIEW_OFFICIAL_CACHE.pop(next(iter(_PREVIEW_OFFICIAL_CACHE)), None)
+                    _PREVIEW_OFFICIAL_CACHE[key] = (time.monotonic(), [dict(row) for row in official])
         except (ValueError, requests.RequestException):
             official = None
         if official and not boats:
@@ -601,7 +625,7 @@ def official_fill(boats, identity):
                         a[k], used = b[k], True
     if not boats:
         raise ValueError("BOAT RACE公式・競艇日和から出走表を確認できませんでした。")
-    if any(b["exTime"] is None for b in boats) and not any(b[k] is None for b in boats for k in ROSTER_FIELDS):
+    if not roster_only and any(b["exTime"] is None for b in boats) and not any(b[k] is None for b in boats for k in ROSTER_FIELDS):
         try:
             official = official_get("beforeinfo", identity)
         except (ValueError, requests.RequestException):
@@ -613,9 +637,9 @@ def official_fill(boats, identity):
     return boats, used
 
 
-def biyori_fill(boats, identity):
+def biyori_fill(boats, identity, roster_only=False):
     try:
-        biyori = fetch_biyori_race(identity)
+        biyori = fetch_biyori_race(identity, roster_only=True) if roster_only else fetch_biyori_race(identity)
     except (ValueError, requests.RequestException):
         biyori = None
     if not biyori:
@@ -635,39 +659,40 @@ def biyori_fill(boats, identity):
     return boats, used
 
 
-def get_verified_race(identity, prefer="official"):
+def get_verified_race(identity, prefer="official", roster_only=False):
+    fields = ROSTER_FIELDS if roster_only else AUTO_FIELDS
     key = tuple(identity[k] for k in ("hiduke", "place_no", "race_no")) + (prefer,)
     now = time.time()
     cached = _FETCH_CACHE.get(key)
     if cached and now - cached["ts"] < CACHE_TTL_SECONDS:
         return {**cached["data"], "cached": True}
     if prefer == "biyori":
-        boats, _biyori_used = biyori_fill(None, identity)
+        boats, _biyori_used = biyori_fill(None, identity) if not roster_only else biyori_fill(None, identity, roster_only=True)
         source = "ボートレース日和" if boats else "BOAT RACE公式"
-        if not boats or any(b[k] is None for b in boats for k in AUTO_FIELDS):
+        if not boats or any(b[k] is None for b in boats for k in fields):
             try:
-                boats, used = official_fill(boats, identity)
+                boats, used = official_fill(boats, identity) if not roster_only else official_fill(boats, identity, roster_only=True)
             except ValueError:
                 used = False
             if used and source != "BOAT RACE公式":
                 source += "＋BOAT RACE公式"
     else:
         try:
-            boats, _official_used = official_fill(None, identity)
+            boats, _official_used = official_fill(None, identity) if not roster_only else official_fill(None, identity, roster_only=True)
         except ValueError:
             boats = None
         source = "BOAT RACE公式" if boats else "ボートレース日和"
-        if not boats or any(b[k] is None for b in boats for k in AUTO_FIELDS):
-            boats, used = biyori_fill(boats, identity)
+        if not boats or any(b[k] is None for b in boats for k in fields):
+            boats, used = biyori_fill(boats, identity) if not roster_only else biyori_fill(boats, identity, roster_only=True)
             if used and source != "ボートレース日和":
                 source += "＋ボートレース日和"
     if not boats:
         raise ValueError("BOAT RACE公式・競艇日和から出走表を確認できませんでした。")
-    missing = any(b[k] is None for b in boats for k in AUTO_FIELDS)
+    missing = any(b[k] is None for b in boats for k in fields)
     data = {"raceName": f"{identity['hiduke']} {VENUES[identity['place_no'] - 1]['name']} {identity['race_no']}R",
             "boats": [{k: v for k, v in b.items() if k != "_player"} for b in boats],
             "missing": missing, "source": source}
-    if not missing:
+    if not roster_only and not missing:
         if len(_FETCH_CACHE) >= 200:
             _FETCH_CACHE.pop(next(iter(_FETCH_CACHE)), None)
         _FETCH_CACHE[key] = {"ts": time.time(), "data": data}
@@ -828,7 +853,7 @@ def api_current_race():
         return jsonify({"error": "開催場・レース番号を確認してください。"}), 400
     identity = {"hiduke": datetime.now(JST).strftime("%Y%m%d"), "place_no": int(code), "race_no": race}
     try:
-        return jsonify(get_verified_race(identity))
+        return jsonify(get_verified_race(identity, roster_only=True) if payload.get("rosterOnly") is True else get_verified_race(identity))
     except (ValueError, requests.RequestException) as exc:
         return jsonify({"error": fetch_error(exc)}), 502
 
@@ -1776,7 +1801,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       fillTripleBox(box, merged, !entry.omega);
     }
 
-    async function runPredict(saveIdentity = null) {
+    async function runPredict(saveIdentity = null, previewOnly = false) {
       const id = ++predictAttempt;
       const phase = activePredictionPhase();
       const preExhibition = phase === 'pre';
@@ -1822,7 +1847,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           return;
         }
         if (id !== predictAttempt) return;
-        if (fixedKey) {
+        if (fixedKey && !previewOnly) {
           try {
             if (!fixedRecord) {
               await addFirstPrediction({ ...identity, key: fixedKey, phase, savedAt: new Date().toISOString(), combos: data.combos.map(({key, prob}) => ({key, prob})), ranked: data.ranked, likelyStyle: data.likelyStyle });
@@ -1858,7 +1883,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       `).join('');
       individualResult = { id, phase, combos: data.combos };
       const topCombos = drawIndividualCombos(data.combos, phase);
-      if (identity) void drawTriple(identity, data.combos);
+      if (identity && !previewOnly) void drawTriple(identity, data.combos);
     }
 
     document.getElementById('backBtn').addEventListener('click', showVenues);
@@ -1872,7 +1897,31 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const status = document.getElementById('fetchStatus');
       status.classList.remove('hidden');
       status.textContent = `${selectedVenue.name} ${race}R：取得中…`;
+      let showedRoster = false;
       try {
+        if (automatic) {
+          // Preview only. A prediction is saved by the existing complete-data path below.
+          try {
+            const early = await fetch('/api/race/current', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ venue, race, rosterOnly: true }),
+              signal: controller.signal
+            });
+            const pre = early.ok ? await readJsonResponse(early) : null;
+            if (!current()) return;
+            if (pre?.boats?.length === 6) {
+              selectedDate = /^([0-9]{8})\s/.exec(pre.raceName || "")?.[1] || null;
+              updateHeader();
+              boats = pre.boats;
+              renderBoatInputs();
+              showedRoster = true;
+              status.textContent = `${selectedVenue.name} ${race}R：出走表を先に表示（展示の取得中）`;
+              if (activePredictionPhase() === "pre") void runPredict(null, true);
+            }
+          } catch {
+            if (!current()) return;
+          }
+        }
         const res = await fetch(automatic ? '/api/race/current' : '/api/fetch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1883,7 +1932,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (!current()) return;
         if (!res.ok) {
           status.textContent = `${selectedVenue.name} ${race}R：${data.error || '取得に失敗しました'}`;
-          if (automatic) { clearPrediction('レースデータ未取得'); void loadRaceSchedule(); }
+          if (automatic) { if (!showedRoster || activePredictionPhase() === 'post') clearPrediction('レースデータ未取得'); void loadRaceSchedule(); }
           return;
         }
         selectedDate = /^([0-9]{8})\s/.exec(data.raceName || "")?.[1] || null;
@@ -1905,7 +1954,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (current()) {
           if (automatic) void loadRaceSchedule();
           status.textContent = `${selectedVenue.name} ${race}R：通信エラーが発生しました。`;
-          if (automatic) clearPrediction('レースデータ未取得');
+          if (automatic && (!showedRoster || activePredictionPhase() === 'post')) clearPrediction('レースデータ未取得');
         }
       } finally {
         if (sourceController === controller) sourceController = null;
