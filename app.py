@@ -1606,8 +1606,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!box) return;
       box.replaceChildren();
       if (!identity?.day || !identity?.venue) return;
-      if (tripleDay !== identity.day) {
-        tripleDay = identity.day;
+      {
         tripleMap = new Map();
         const iso = identity.day.slice(0, 4) + '-' + identity.day.slice(4, 6) + '-' + identity.day.slice(6, 8);
         try {
@@ -1691,7 +1690,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       `).join('');
       individualResult = { id, phase, combos: data.combos };
       const topCombos = drawIndividualCombos(data.combos, phase);
-      if (preExhibition && saveIdentity) void drawTriple(saveIdentity, data.combos);
+      const tripleIdentity = saveIdentity || (selectedDate ? { day: selectedDate, venue: selectedVenue.code, race: selectedRace } : null);
+      if (tripleIdentity) void drawTriple(tripleIdentity, data.combos);
       if (saveIdentity && (!preExhibition || !completeExhibition)) {
         void rememberFirstPrediction(saveIdentity, phase, topCombos, () => id === predictAttempt);
       }
