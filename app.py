@@ -635,21 +635,32 @@ def biyori_fill(boats, identity):
     return boats, used
 
 
-def get_verified_race(identity):
-    key = tuple(identity[k] for k in ("hiduke", "place_no", "race_no"))
+def get_verified_race(identity, prefer="official"):
+    key = tuple(identity[k] for k in ("hiduke", "place_no", "race_no")) + (prefer,)
     now = time.time()
     cached = _FETCH_CACHE.get(key)
     if cached and now - cached["ts"] < CACHE_TTL_SECONDS:
         return {**cached["data"], "cached": True}
-    try:
-        boats, _official_used = official_fill(None, identity)
-    except ValueError:
-        boats = None
-    source = "BOAT RACE公式" if boats else "ボートレース日和"
-    if not boats or any(b[k] is None for b in boats for k in AUTO_FIELDS):
-        boats, used = biyori_fill(boats, identity)
-        if used and source != "ボートレース日和":
-            source += "＋ボートレース日和"
+    if prefer == "biyori":
+        boats, _biyori_used = biyori_fill(None, identity)
+        source = "ボートレース日和" if boats else "BOAT RACE公式"
+        if not boats or any(b[k] is None for b in boats for k in AUTO_FIELDS):
+            try:
+                boats, used = official_fill(boats, identity)
+            except ValueError:
+                used = False
+            if used and source != "BOAT RACE公式":
+                source += "＋BOAT RACE公式"
+    else:
+        try:
+            boats, _official_used = official_fill(None, identity)
+        except ValueError:
+            boats = None
+        source = "BOAT RACE公式" if boats else "ボートレース日和"
+        if not boats or any(b[k] is None for b in boats for k in AUTO_FIELDS):
+            boats, used = biyori_fill(boats, identity)
+            if used and source != "ボートレース日和":
+                source += "＋ボートレース日和"
     if not boats:
         raise ValueError("BOAT RACE公式・競艇日和から出走表を確認できませんでした。")
     missing = any(b[k] is None for b in boats for k in AUTO_FIELDS)
@@ -698,7 +709,8 @@ def api_today_predict():
     if venue is None:
         return jsonify({"error": "本日の開催一覧にない場です。"}), 404
     try:
-        data = get_verified_race({"hiduke": schedule["day"], "place_no": int(code), "race_no": race})
+        data = get_verified_race({"hiduke": schedule["day"], "place_no": int(code), "race_no": race},
+                                 prefer="biyori" if payload.get("phase") == "pre" else "official")
     except (ValueError, requests.RequestException) as exc:
         return jsonify({"error": fetch_error(exc)}), 502
     if payload.get("phase") == "pre":
