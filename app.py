@@ -1457,6 +1457,93 @@ def api_cloud_history_post():
         return jsonify({"error":"クラウド保存先に接続できませんでした"}),503
 
 
+# Official daily payouts are fetched once for all venues, not once per race.
+_DAILY_RESULT_CACHE = {}
+_DAILY_RESULT_LOCK = Lock()
+_DAILY_RESULT_TTL = 90
+
+
+def parse_daily_results(html, day):
+    soup = BeautifulSoup(html, "html.parser")
+    if not any("本日の払戻金一覧" in h.get_text(strip=True) for h in soup.find_all(["h2","h3"])):
+        raise ValueError("公式払戻金一覧を確認できません。")
+    results = {}
+    verified_links = 0
+    for row in soup.select("table tr"):
+        cells = row.find_all("td", recursive=False)
+        for index, cell in enumerate(cells):
+            amount = cell.get_text(" ", strip=True)
+            if not re.fullmatch(r"[¥￥]\s*[0-9,]+", amount):
+                continue
+            for link in cell.select("a[href]"):
+                parts = urlsplit(link["href"])
+                if parts.path != "/owpc/pc/race/raceresult" or parts.netloc not in ("","www.boatrace.jp","boatrace.jp"):
+                    continue
+                q = parse_qs(parts.query)
+                code, race = q.get("jcd",[""])[0], q.get("rno",[""])[0]
+                if q.get("hd",[""])[0] != day or not re.fullmatch(r"(?:0[1-9]|1[0-9]|2[0-4])",code) or not re.fullmatch(r"(?:[1-9]|1[0-2])",race):
+                    continue
+                verified_links += 1
+                def lanes_from(node):
+                    nums = [n.get_text(strip=True) for n in node.select(".numberSet1_number")]
+                    if nums:
+                        return nums
+                    text = node.get_text(" ",strip=True)
+                    return re.findall(r"[1-6]",text) if re.fullmatch(r"[1-6](?:\s*[-–－]\s*|\s+)[1-6](?:\s*[-–－]\s*|\s+)[1-6]",text) else []
+                lanes = lanes_from(cell) or (lanes_from(cells[index-1]) if index else [])
+                if len(lanes)!=3 or len(set(lanes))!=3 or any(x not in "123456" or len(x)!=1 for x in lanes):
+                    continue
+                ticket = "-".join(lanes)
+                key = code + "-" + race
+                if ticket not in results.setdefault(key,[]):
+                    results[key].append(ticket)
+    if verified_links and not results:
+        raise ValueError("公式結果の組番を確認できません。")
+    return results
+
+
+def daily_official_results(day):
+    with _DAILY_RESULT_LOCK:
+        old = _DAILY_RESULT_CACHE.get(day)
+        if old and time.monotonic() - old["ts"] < _DAILY_RESULT_TTL:
+            return old["results"], old["stale"]
+        try:
+            with upstream_turn():
+                response = requests.get(OFFICIAL_BASE+"pay",params={"hd":day},timeout=(5,12))
+            response.raise_for_status()
+            fresh = parse_daily_results(response.content,day)
+            results = {**(old["results"] if old else {}), **fresh}
+            stale = False
+        except (ValueError,requests.RequestException):
+            results = old["results"] if old else {}
+            stale = True
+        if len(_DAILY_RESULT_CACHE)>=7 and day not in _DAILY_RESULT_CACHE:
+            _DAILY_RESULT_CACHE.pop(next(iter(_DAILY_RESULT_CACHE)),None)
+        _DAILY_RESULT_CACHE[day]={"ts":time.monotonic(),"results":results,"stale":stale}
+        return results, stale
+
+
+@app.get("/api/race/daily-hits")
+def api_daily_hits():
+    day = request.args.get("day","")
+    if day != datetime.now(JST).strftime("%Y%m%d"):
+        return jsonify({"error":"本日の日付を確認してください。"}),400
+    results, stale = daily_official_results(day)
+    records, imports, storage_ok = [], {}, True
+    try:
+        iso=datetime.strptime(day,"%Y%m%d").date().isoformat()
+        imports=read_imported_day(iso)
+        if _DATABASE_URL:
+            with connect_import_storage() as connection:
+                for phase in ("pre","post"):
+                    rows=connection.execute(_NATIVE_DAY_LIST,(iso,phase)).fetchall()
+                    records.extend({"key":r["key"],"combos":r["combos"]} for row in rows if (r:=safe_native_display(row[0])) is not None)
+    except Exception:
+        storage_ok=False
+    return jsonify({"day":day,"results":results,"stale":stale,"storageOk":storage_ok,
+                    "records":records,"miyuki":imports.get("miyuki",[]),"omega":imports.get("omega",[])})
+
+
 HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="ja">
 <head>
@@ -1502,6 +1589,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .venue-no-meeting > div:nth-child(2) > div { color: #e2e8f0; }
     .venue-no-meeting > div:nth-child(2) > div:nth-child(2) { background: #334155; }
     .venue-no-meeting [data-meet] { color: #fff; }
+    .race-hit-grid { display:grid; grid-template-columns:1fr; gap:1px; font-size:9px; line-height:1.25; margin-top:3px; }
+    .race-hit-grid:empty { display:none; }
+    .race-hit-grid span { display:block; white-space:nowrap; }
+    .race-hit-grid .hit-yes { font-weight:800; color:#b91c1c; background:#fef2f2; border-radius:3px; padding:0 2px; }
+    .bg-sky-700 .race-hit-grid .hit-yes { color:#991b1b; }
     .no-scrollbar::-webkit-scrollbar { display: none; }
     .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
   </style>
@@ -1579,6 +1671,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div class="bg-white rounded-2xl border border-sky-200 p-2.5 shadow-sm">
       <div class="flex gap-1.5 overflow-x-auto no-scrollbar" id="raceBar"></div>
       <p id="raceSchedule" class="mt-2 text-xs font-bold text-slate-600" aria-live="polite"></p>
+      <p id="raceHitLegend" class="mt-1 text-[10px] text-slate-600"></p>
     </div>
 
     <!-- URL Fetch Card -->
@@ -2254,13 +2347,111 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById('headerSub').textContent = `${date}　${selectedVenue.badge} / ${tMap[selectedVenue.type]}`;
     }
 
+    const dailyHitCache = new Map();
+    const dailyHitInflight = new Map();
+
+    function hitTicketKeys(rows) {
+      return [...new Set((Array.isArray(rows) ? rows : []).map(x=>typeof x==='string'?x:x?.key)
+        .filter(x=>typeof x==='string' && /^[1-6]-[1-6]-[1-6]$/.test(x) && new Set(x.split('-')).size===3))];
+    }
+
+    function hitStatus(actual,picks) {
+      return !actual?.length || !picks?.length ? 'unknown' : picks.some(x=>actual.includes(x))?'hit':'miss';
+    }
+
+    function raceHitSummary(actual, imported, pre, post) {
+      const m=hitTicketKeys(imported?.miyuki?.tickets);
+      const o=hitTicketKeys([...(imported?.omega?.main||[]),...(imported?.omega?.osae||[])]);
+      const p=hitTicketKeys(pre).slice(0,10), q=hitTicketKeys(post).slice(0,6);
+      // This is the same union displayed by the existing triple-combine screen.
+      // Only call it combined when all three sources are actually present.
+      const combo = c => c.length&&m.length&&o.length ? mergeTripleSets(c,m,o).entries.map(x=>x.key) : [];
+      return {m:hitStatus(actual,m),o:hitStatus(actual,o),pre:hitStatus(actual,p),post:hitStatus(actual,q),
+        combinedPre:hitStatus(actual,combo(p)),combinedPost:hitStatus(actual,combo(q))};
+    }
+
+    function drawRaceHitBadges() {
+      const day=selectedDate||jstDate(), code=selectedVenue?.code, state=dailyHitCache.get(day);
+      const legend=document.getElementById('raceHitLegend');
+      if (!legend || venueListVisible()) return;
+      const symbols={hit:'🎯',miss:'×',unknown:'－'};
+      const titleFor={hit:'的中',miss:'外れ',unknown:'未保存／未確認'};
+      for(const el of document.querySelectorAll('#raceBar [data-hit-race]')) {
+        const race=Number(el.dataset.hitRace), key=code+'-'+race;
+        el.replaceChildren();
+        const actual=state?.results?.[key];
+        if (!actual?.length) continue; // no false misses before official result
+        const entry=state.imported.get(key);
+        const saved=state.saved;
+        const pre=saved.get(day+':'+code+':'+race+':pre')||[];
+        const post=saved.get(day+':'+code+':'+race+':post')||[];
+        const r=raceHitSummary(actual,entry,pre,post);
+        const lines=[['M',r.m],['Ω',r.o],['C前',r.pre,'後',r.post],['合前',r.combinedPre,'後',r.combinedPost]];
+        for(const line of lines) {
+          const item=document.createElement('span');
+          item.textContent=line[0]+symbols[line[1]]+(line.length===4?' '+line[2]+symbols[line[3]]:'');
+          if(line[1]==='hit'||line[3]==='hit')item.classList.add('hit-yes');
+          el.appendChild(item);
+        }
+        el.setAttribute('aria-label','公式結果 '+actual.join('／')+'、MIYUKI '+titleFor[r.m]+'、Ω '+titleFor[r.o]+
+          '、Cloud 展示前 '+titleFor[r.pre]+' 展示後 '+titleFor[r.post]+'、合体 展示前 '+titleFor[r.combinedPre]+' 展示後 '+titleFor[r.combinedPost]);
+      }
+      legend.textContent=!state?'公式の的中結果を確認中…':(state.stale?'公式結果の更新未確認。確認済み分のみ。 ':'')+
+        'M=MIYUKI、Ω、C=Cloud、合=合体｜🎯的中 ×外れ －未確認｜前10点・後6点の保存照合（締切後保存含む）';
+    }
+
+    async function loadRaceHitBadges(day=jstDate()) {
+      if (venueListVisible() || day!==jstDate()) return;
+      const old=dailyHitCache.get(day);
+      if (old && Date.now()-old.at<90000) {drawRaceHitBadges();return;}
+      if(dailyHitInflight.has(day))return dailyHitInflight.get(day);
+      const task=(async()=>{
+        try {
+          const res=await fetch('/api/race/daily-hits?day='+encodeURIComponent(day),{cache:'no-store'});
+          const data=res.ok?await res.json():null;
+          if(data?.day!==day)throw new Error('結果未取得');
+          const imported=new Map(old?.imported||[]);
+          if (data.storageOk) {
+            for(const r of data.miyuki||[]) {const k=r.jcd+'-'+r.raceNo;imported.set(k,{...imported.get(k),miyuki:r});}
+            for(const r of data.omega||[]) {const k=r.jcd+'-'+r.raceNo;imported.set(k,{...imported.get(k),omega:r});}
+          }
+          const saved=new Map(old?.saved||[]);
+          for(const r of data.records||[])if(r.key?.startsWith(day+':'))saved.set(r.key,r.combos);
+          // Match existing first-prediction precedence: this browser's saved first wins.
+          try{
+            const local=await readPredictions(Number.MAX_SAFE_INTEGER);
+            for(const r of local)if(r.day===day&&r.key?.startsWith(day+':')&&r.combos?.length)saved.set(r.key,r.combos);
+          }catch{}
+          for(const phase of ['pre','post']){
+            try{
+              const rows=JSON.parse(localStorage.getItem('kyotei-cloud-batch-ready-v1:'+day+':'+phase)||'[]');
+              for(const r of rows)if(validBatchCombos(r.combos,phase)){
+                const key=[day,r.venue,r.race,phase].join(':');
+                if(!saved.has(key))saved.set(key,r.combos);
+              }
+            }catch{}
+          }
+          dailyHitCache.set(day,{at:Date.now(),results:{...(old?.results||{}),...(data.results||{})},saved,imported,stale:!!data.stale||!data.storageOk});
+        }catch{
+          dailyHitCache.set(day,{at:Date.now(),results:old?.results||{},saved:old?.saved||new Map(),imported:old?.imported||new Map(),stale:true});
+        }
+        drawRaceHitBadges();
+      })();
+      dailyHitInflight.set(day,task);
+      try{await task;}finally{dailyHitInflight.delete(day);}
+    }
+
     function renderRaceBar() {
       const bar = document.getElementById('raceBar');
       bar.innerHTML = Array.from({ length: 12 }, (_, i) => i + 1).map(r => `
         <button data-r="${r}" aria-label="${r}R" class="r-btn px-2.5 py-1.5 rounded-lg text-xs font-extrabold whitespace-nowrap ${r===selectedRace?'bg-sky-700 text-white':'bg-slate-100 text-slate-700'}">
           <span>${r}R</span><span class="block text-[9px] font-normal" data-cutoff="${r}">—</span>
+          <span class="race-hit-grid" data-hit-race="${r}"></span>
         </button>
       `).join('');
+      drawRaceHitBadges();
+      // Give the race's own data request first priority; no result fetch for 0R.
+      if (selectedRace) setTimeout(() => void loadRaceHitBadges(), 1000);
       bar.querySelectorAll('.r-btn').forEach(btn => {
         btn.addEventListener('click', () => {
           const next = Number(btn.dataset.r);
