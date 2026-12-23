@@ -1463,7 +1463,7 @@ _DAILY_RESULT_LOCK = Lock()
 _DAILY_RESULT_TTL = 90
 
 
-def parse_daily_results(html, day):
+def parse_daily_results(html, day, payouts=None):
     soup = BeautifulSoup(html, "html.parser")
     if not any("本日の払戻金一覧" in h.get_text(strip=True) for h in soup.find_all(["h2","h3"])):
         raise ValueError("公式払戻金一覧を確認できません。")
@@ -1473,7 +1473,10 @@ def parse_daily_results(html, day):
         cells = row.find_all("td", recursive=False)
         for index, cell in enumerate(cells):
             amount = cell.get_text(" ", strip=True)
-            if not re.fullmatch(r"[¥￥]\s*[0-9,]+", amount):
+            if not re.fullmatch(r"[¥￥]\s*(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)", amount):
+                continue
+            yen = int(re.sub(r"[^0-9]", "", amount))
+            if yen <= 0:
                 continue
             for link in cell.select("a[href]"):
                 parts = urlsplit(link["href"])
@@ -1497,6 +1500,8 @@ def parse_daily_results(html, day):
                 key = code + "-" + race
                 if ticket not in results.setdefault(key,[]):
                     results[key].append(ticket)
+                if payouts is not None:
+                    payouts.setdefault(key,{})[ticket] = yen
     if verified_links and not results:
         raise ValueError("公式結果の組番を確認できません。")
     return results
@@ -1506,21 +1511,24 @@ def daily_official_results(day):
     with _DAILY_RESULT_LOCK:
         old = _DAILY_RESULT_CACHE.get(day)
         if old and time.monotonic() - old["ts"] < _DAILY_RESULT_TTL:
-            return old["results"], old["stale"]
+            return old["results"], old["stale"], old.get("payouts",{})
         try:
             with upstream_turn():
                 response = requests.get(OFFICIAL_BASE+"pay",params={"hd":day},timeout=(5,12))
             response.raise_for_status()
-            fresh = parse_daily_results(response.content,day)
+            fresh_payouts={}
+            fresh = parse_daily_results(response.content,day,fresh_payouts)
             results = {**(old["results"] if old else {}), **fresh}
+            payouts = {**(old.get("payouts",{}) if old else {}), **fresh_payouts}
             stale = False
         except (ValueError,requests.RequestException):
             results = old["results"] if old else {}
+            payouts = old.get("payouts",{}) if old else {}
             stale = True
         if len(_DAILY_RESULT_CACHE)>=7 and day not in _DAILY_RESULT_CACHE:
             _DAILY_RESULT_CACHE.pop(next(iter(_DAILY_RESULT_CACHE)),None)
-        _DAILY_RESULT_CACHE[day]={"ts":time.monotonic(),"results":results,"stale":stale}
-        return results, stale
+        _DAILY_RESULT_CACHE[day]={"ts":time.monotonic(),"results":results,"payouts":payouts,"stale":stale}
+        return results, stale, payouts
 
 
 @app.get("/api/race/daily-hits")
@@ -1528,7 +1536,7 @@ def api_daily_hits():
     day = request.args.get("day","")
     if day != datetime.now(JST).strftime("%Y%m%d"):
         return jsonify({"error":"本日の日付を確認してください。"}),400
-    results, stale = daily_official_results(day)
+    results, stale, payouts = daily_official_results(day)
     records, imports, storage_ok = [], {}, True
     try:
         iso=datetime.strptime(day,"%Y%m%d").date().isoformat()
@@ -1540,7 +1548,7 @@ def api_daily_hits():
                     records.extend({"key":r["key"],"combos":r["combos"]} for row in rows if (r:=safe_native_display(row[0])) is not None)
     except Exception:
         storage_ok=False
-    return jsonify({"day":day,"results":results,"stale":stale,"storageOk":storage_ok,
+    return jsonify({"day":day,"results":results,"payouts":payouts,"stale":stale,"storageOk":storage_ok,
                     "records":records,"miyuki":imports.get("miyuki",[]),"omega":imports.get("omega",[])})
 
 
@@ -1589,6 +1597,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .venue-no-meeting > div:nth-child(2) > div { color: #e2e8f0; }
     .venue-no-meeting > div:nth-child(2) > div:nth-child(2) { background: #334155; }
     .venue-no-meeting [data-meet] { color: #fff; }
+    .ticket-winner { background:#dcfce7 !important; border-color:#16a34a !important; color:#14532d !important; box-shadow:0 0 0 1px #16a34a; border-radius:6px; }
+    .ticket-winner .ticket-payout { font-size:10px; font-weight:800; color:#14532d; white-space:nowrap; }
+    .ticket-winner > span { color:#14532d; }
+    #combosOutput .ticket-winner { flex-wrap:wrap; gap:1px; }
+    #combosOutput .ticket-winner .ticket-payout { flex-basis:100%; }
+    .batch-ticket.ticket-winner { padding:2px 3px; display:inline-flex; flex-wrap:wrap; align-items:center; gap:3px; }
     .race-hit-grid { display:grid; grid-template-columns:1fr; gap:1px; font-size:9px; line-height:1.25; margin-top:3px; }
     .race-hit-grid:empty { display:none; }
     .race-hit-grid span { display:block; white-space:nowrap; }
@@ -2370,6 +2384,32 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         combinedPre:hitStatus(actual,combo(p)),combinedPost:hitStatus(actual,combo(q))};
     }
 
+    function tagTicket(element, identity, ticket) {
+      if (!identity?.day || !identity?.venue || !identity?.race) return;
+      element.dataset.resultDay=identity.day;
+      element.dataset.resultVenue=identity.venue;
+      element.dataset.resultRace=String(identity.race);
+      element.dataset.resultTicket=ticket;
+    }
+
+    function paintWinningTickets(root=document) {
+      for(const el of root.querySelectorAll('[data-result-ticket]')) {
+        const {resultDay:day,resultVenue:venue,resultRace:race,resultTicket:ticket}=el.dataset;
+        const result=dailyHitCache.get(day), key=venue+'-'+race;
+        const won=!!result?.results?.[key]?.includes(ticket);
+        el.classList.toggle('ticket-winner',won);
+        let label=el.querySelector('.ticket-payout');
+        if(!won){label?.remove();continue;}
+        const yen=result?.payouts?.[key]?.[ticket];
+        if(!label){
+          label=document.createElement('span');
+          label.className='ticket-payout';
+          el.appendChild(label);
+        }
+        label.textContent=Number.isSafeInteger(yen)&&yen>0?'🎯 '+yen.toLocaleString('ja-JP')+'円 /100円':'🎯 払戻未確認';
+      }
+    }
+
     function drawRaceHitBadges() {
       const day=selectedDate||jstDate(), code=selectedVenue?.code, state=dailyHitCache.get(day);
       const legend=document.getElementById('raceHitLegend');
@@ -2400,10 +2440,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         'M=MIYUKI、Ω、C=Cloud、合=合体｜🎯的中 ×外れ －未確認｜前10点・後6点の保存照合（締切後保存含む）';
     }
 
-    async function loadRaceHitBadges(day=jstDate()) {
-      if (venueListVisible() || day!==jstDate()) return;
+    async function loadRaceHitBadges(day=jstDate(), allowList=false) {
+      if ((!allowList && venueListVisible()) || day!==jstDate()) return;
       const old=dailyHitCache.get(day);
-      if (old && Date.now()-old.at<90000) {drawRaceHitBadges();return;}
+      if (old && Date.now()-old.at<90000) {drawRaceHitBadges();paintWinningTickets();return;}
       if(dailyHitInflight.has(day))return dailyHitInflight.get(day);
       const task=(async()=>{
         try {
@@ -2431,11 +2471,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               }
             }catch{}
           }
-          dailyHitCache.set(day,{at:Date.now(),results:{...(old?.results||{}),...(data.results||{})},saved,imported,stale:!!data.stale||!data.storageOk});
+          dailyHitCache.set(day,{at:Date.now(),results:{...(old?.results||{}),...(data.results||{})},payouts:{...(old?.payouts||{}),...(data.payouts||{})},saved,imported,stale:!!data.stale||!data.storageOk});
         }catch{
-          dailyHitCache.set(day,{at:Date.now(),results:old?.results||{},saved:old?.saved||new Map(),imported:old?.imported||new Map(),stale:true});
+          dailyHitCache.set(day,{at:Date.now(),results:old?.results||{},payouts:old?.payouts||{},saved:old?.saved||new Map(),imported:old?.imported||new Map(),stale:true});
         }
         drawRaceHitBadges();
+        paintWinningTickets();
       })();
       dailyHitInflight.set(day,task);
       try{await task;}finally{dailyHitInflight.delete(day);}
@@ -2506,7 +2547,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       });
     }
 
-    function drawIndividualCombos(combos, phase) {
+    function drawIndividualCombos(combos, phase, identity=null) {
       const selected = Number(document.getElementById('prePointCount').value);
       const count = phase === 'pre' ? ([4, 6, 8, 10, 12].includes(selected) ? selected : 10) : 6;
       const topCombos = combos.slice(0, count);
@@ -2517,6 +2558,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <span class="text-sky-700">${c.prob}%</span>
         </div>
       `).join('');
+      const container=document.getElementById('combosOutput');
+      [...container.children].forEach((el,i)=>tagTicket(el,identity,topCombos[i].key));
+      paintWinningTickets(container);
       return topCombos;
     }
 
@@ -2535,7 +2579,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return { total: order.length, entries };
     }
 
-    function tripleChip(key, srcs) {
+    function tripleChip(key, srcs, identity=null) {
       const chip = document.createElement('span');
       const n = srcs.length;
       chip.style.cssText = 'display:inline-flex;flex-direction:column;align-items:center;padding:2px 7px;border-radius:8px;border:1px solid;font-weight:700;line-height:1.25;' +
@@ -2548,27 +2592,29 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       s.style.cssText = 'font-size:9px;font-weight:600;opacity:0.75;';
       s.textContent = srcs.map(x => x === 'アプリ' ? 'ア' : x === 'MIYUKI' ? 'M' : 'Ω').join('·');
       chip.append(k, s);
+      tagTicket(chip,identity,key);
       return chip;
     }
 
-    function fillTripleBox(box, merged, omegaMissing) {
+    function fillTripleBox(box, merged, omegaMissing, identity=null) {
       const head = document.createElement('div');
       head.className = 'font-bold text-slate-800';
       head.textContent = 'トリプル合体（アプリ＋MIYUKI＋Ω） ' + merged.total + '点';
       box.appendChild(head);
       const wrap = document.createElement('div');
       wrap.style.cssText = 'display:flex;flex-wrap:wrap;gap:4px;margin-top:4px;';
-      for (const e of merged.entries) wrap.appendChild(tripleChip(e.key, e.srcs));
+      for (const e of merged.entries) wrap.appendChild(tripleChip(e.key, e.srcs,identity));
       box.appendChild(wrap);
       const legend = document.createElement('div');
       legend.style.cssText = 'font-size:10px;color:#64748b;margin-top:4px;';
-      legend.textContent = '色：赤=3つ重なり、青=2つ、グレー=1つ';
+      legend.textContent = '色：緑=的中（払戻100円あたり）、赤=3つ重なり、青=2つ、グレー=1つ';
       box.appendChild(legend);
       if (omegaMissing) {
         const d = document.createElement('div');
         d.textContent = 'Ωは展示後が出たら入ります';
         box.appendChild(d);
       }
+      paintWinningTickets(box);
     }
 
     let tripleDay = null;
@@ -2619,7 +2665,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       const merged = mergeTripleSets(combos.map(c => c.key), entry.miyuki?.tickets || [],
         [...(entry.omega?.main || []), ...(entry.omega?.osae || [])]);
-      fillTripleBox(box, merged, !entry.omega);
+      fillTripleBox(box, merged, !entry.omega,identity);
     }
 
     function readPredictionEnv() {
@@ -2710,8 +2756,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </div>
         </div>
       `).join('');
-      individualResult = { id, phase, combos: data.combos };
-      const topCombos = drawIndividualCombos(data.combos, phase);
+      individualResult = { id, phase, combos: data.combos, identity:previewOnly?null:identity };
+      const topCombos = drawIndividualCombos(data.combos, phase,previewOnly?null:identity);
       if (identity && !previewOnly) void drawTriple(identity, topCombos);
     }
 
@@ -2836,7 +2882,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     document.getElementById('prePointCount').addEventListener('change', () => {
       const result = individualResult;
       if (activePredictionPhase() === 'pre' && result?.phase === 'pre' && result.id === predictAttempt) {
-        const top = drawIndividualCombos(result.combos, 'pre');
+        const top = drawIndividualCombos(result.combos, 'pre',result.identity);
         if (selectedDate) void drawTriple({day:selectedDate,venue:selectedVenue.code,race:selectedRace},top,true);
       }
     });
@@ -2939,13 +2985,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!entry?.omega && !entry?.miyuki) return;
       const merged = mergeTripleSets(row.combos.slice(0,batchPointCount("pre")).map(c => c.key), entry.miyuki?.tickets || [],
         [...(entry.omega?.main || []), ...(entry.omega?.osae || [])]);
-      fillTripleBox(row.comboLine, merged, !entry.omega);
+      fillTripleBox(row.comboLine, merged, !entry.omega,{day:batch.day,venue:row.venue,race:row.race});
     }
 
     function drawBatchRow(row, phase) {
-      row.line.textContent = row.race + 'R：' + (row.status === 'ready'
-        ? row.combos.slice(0, batchPointCount(phase)).map(c => c.key + ' (' + c.prob + '%)').join('、')
-        : row.reason);
+      row.line.textContent = row.race+'R：';
+      if(row.status==='ready') {
+        const identity={day:batch.day,venue:row.venue,race:row.race};
+        row.combos.slice(0,batchPointCount(phase)).forEach((c,i)=>{
+          if(i)row.line.appendChild(document.createTextNode('、'));
+          const chip=document.createElement('span');
+          chip.className='batch-ticket';
+          chip.textContent=c.key+' ('+c.prob+'%)';
+          tagTicket(chip,identity,c.key);
+          row.line.appendChild(chip);
+        });
+        paintWinningTickets(row.line);
+      } else row.line.textContent+=row.reason;
       drawCombined(row);
     }
 
@@ -3071,6 +3127,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         batchRunning = false;
         allBtn.disabled = preBatchBtn.disabled = nextPreBtn.disabled = retryBtn.disabled = false;
         if (batch?.rows.some(row => row.status !== 'ready')) retryBtn.classList.remove('hidden');
+        if (batch?.day===jstDate()) void loadRaceHitBadges(batch.day,true);
       }
     }
 
