@@ -753,6 +753,45 @@ def biyori_fill(boats, identity, roster_only=False):
     return boats, used
 
 
+def fill_saved_measured_st(boats, identity):
+    """Use only the explicitly saved measured-ST supplement for this exact racer."""
+    if not _DATABASE_URL or not boats or not any(b.get("st") is None for b in boats):
+        return boats, False
+    day, code, race = identity["hiduke"], f'{identity["place_no"]:02d}', identity["race_no"]
+    try:
+        with connect_import_storage() as connection:
+            row = connection.execute(_NATIVE_SELECT, (datetime.strptime(day, "%Y%m%d").date().isoformat(),
+                                                   code, race, "pre")).fetchone()
+        record = row[0] if row else None
+        if (not valid_native_record(record) or
+            (record["day"], record["venue"], record["race"], record["phase"]) != (day, code, race, "pre")):
+            return boats, False
+        supplement = record.get("st_supplement")
+        if not isinstance(supplement, dict) or supplement.get("method") != "直近の完了3節までの実測正常ST平均":
+            return boats, False
+        lane, player = supplement.get("lane"), supplement.get("player")
+        value = supplement.get("value")
+        if (type(lane) is not int or not 1 <= lane <= 6 or type(player) is not int or
+            not 1000 <= player <= 9999 or type(value) not in (float, int) or not math.isfinite(value) or
+            not .01 <= value <= .99 or type(supplement.get("sample_count")) is not int or
+            supplement["sample_count"] <= 0):
+            return boats, False
+        roster = safe_pre_roster(record)
+        saved = next((b for b in roster or [] if b["id"] == lane), None)
+        live = next((b for b in boats if b["id"] == lane), None)
+        def normalize_name(name):
+            return "".join(name.split()) if isinstance(name, str) else ""
+        if (not saved or not live or live.get("st") is not None or str(live.get("_player")) != str(player) or
+            saved["st"] != value or not normalize_name(saved.get("racerName")) or
+            normalize_name(saved.get("racerName")) != normalize_name(live.get("racerName")) or
+            normalize_name(supplement.get("name")) != normalize_name(live.get("racerName"))):
+            return boats, False
+        return [{**b, "st": value} if b["id"] == lane else dict(b) for b in boats], True
+    except Exception:
+        # A storage/read problem must not invent a missing value or block other verified fields.
+        return boats, False
+
+
 def get_verified_race(identity, prefer="official", roster_only=False):
     fields = ROSTER_FIELDS if roster_only else AUTO_FIELDS
     key = tuple(identity[k] for k in ("hiduke", "place_no", "race_no")) + (prefer,)
@@ -783,6 +822,16 @@ def get_verified_race(identity, prefer="official", roster_only=False):
                 source += "＋ボートレース日和"
     if not boats:
         raise ValueError("BOAT RACE公式・競艇日和から出走表を確認できませんでした。")
+    boats, supplemented = fill_saved_measured_st(boats, identity)
+    if supplemented:
+        source += "（保存済み実測ST補完）"
+        # The official exhibition fetch normally waits for a complete roster.
+        # Once the approved missing ST is filled, retrieve only missing exhibition data.
+        if not roster_only and any(b.get("exTime") is None for b in boats) and not any(b.get(k) is None for b in boats for k in ROSTER_FIELDS):
+            try:
+                boats, _ = official_fill(boats, identity)
+            except (ValueError, requests.RequestException):
+                pass
     missing = any(b[k] is None for b in boats for k in fields)
     data = {"raceName": f"{identity['hiduke']} {VENUES[identity['place_no'] - 1]['name']} {identity['race_no']}R",
             "boats": [{k: v for k, v in b.items() if k != "_player"} for b in boats],
@@ -1879,8 +1928,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById('refreshRaceBtn').classList.remove('hidden');
       await runPredict({ day: snap.day, venue, race, venueName: selectedVenue.name });
       const exhibitionComplete = boats.length === 6 && boats.every(b => b.exTime != null);
+      const rosterComplete = boats.length === 6 && boats.every(b => ['grade','winRate','motor','st','f'].every(k => b[k] != null));
       if (current()) {
-        if (exhibitionComplete) void loadRaceSchedule();
+        if (exhibitionComplete && rosterComplete) void loadRaceSchedule();
         else switchTimer = setTimeout(() => fetchRace(true, !!snap.fromPre), 180);
       }
     }
