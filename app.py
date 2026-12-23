@@ -587,7 +587,11 @@ _DEADLINE_TTL_SECONDS = 180
 
 def cached_deadlines(day, code):
     entry = _DEADLINE_CACHE.get((day, code))
-    return entry[1] if entry and time.monotonic() - entry[0] < _DEADLINE_TTL_SECONDS else None
+    if not entry:
+        return None
+    # A complete verified schedule belongs to one date and venue. A missing
+    # race/time still expires for retry; ordinary race page reads can update it.
+    return entry[1] if len(entry[1]) == 12 or time.monotonic() - entry[0] < _DEADLINE_TTL_SECONDS else None
 
 
 def remember_deadlines(html, identity):
@@ -599,6 +603,9 @@ def remember_deadlines(html, identity):
     if times:
         if len(_DEADLINE_CACHE) >= 48 and (day, code) not in _DEADLINE_CACHE:
             _DEADLINE_CACHE.pop(next(iter(_DEADLINE_CACHE)), None)
+        previous = _DEADLINE_CACHE.get((day, code))
+        if previous:
+            times = {**previous[1], **times}
         _DEADLINE_CACHE[(day, code)] = (time.monotonic(), times)
     return times
 
@@ -873,7 +880,7 @@ def parse_deadlines(html, day, venue):
         for number, cell in zip(race_numbers, cells):
             raw = cell.get_text(strip=True)
             if re.fullmatch(r"(?:[01]?[0-9]|2[0-3]):[0-5][0-9]", raw):
-                times[number] = raw
+                times[number] = raw.zfill(5)
             elif raw in ("中止", "中止順延", "不成立"):
                 times[number] = raw
         return times
@@ -943,6 +950,16 @@ def pre_race_prediction(payload):
     return jsonify(score_boats(clean, env, DEFAULT_WEIGHTS, pre_exhibition=True))
 
 
+def race_response_with_deadlines(data, identity):
+    day, code = identity["hiduke"], f'{identity["place_no"]:02d}'
+    with _DEADLINE_LOCK:
+        entry = _DEADLINE_CACHE.get((day, code))
+        times = dict(entry[1]) if entry else None
+    if times:
+        return {**data, "schedule": {"day": day, "venue": code, "deadlines": times}}
+    return data
+
+
 @app.post("/api/race/current")
 def api_current_race():
     payload = request.get_json(silent=True)
@@ -955,13 +972,13 @@ def api_current_race():
     identity = {"hiduke": datetime.now(JST).strftime("%Y%m%d"), "place_no": int(code), "race_no": race}
     try:
         if payload.get("rosterOnly") is not True:
-            return jsonify(get_verified_race(identity))
+            return jsonify(race_response_with_deadlines(get_verified_race(identity), identity))
         result = get_verified_race(identity, roster_only=True)
         if not result["missing"] and not all(b.get("exTime") is not None for b in result["boats"]):
             preview = pre_race_prediction({"boats": result["boats"], "env": payload.get("env")})
             if preview.status_code == 200:
                 result["previewPrediction"] = preview.get_json()
-        return jsonify(result)
+        return jsonify(race_response_with_deadlines(result, identity))
     except (ValueError, requests.RequestException) as exc:
         return jsonify({"error": fetch_error(exc)}), 502
 
@@ -977,7 +994,7 @@ def api_fetch():
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     try:
-        return jsonify(get_verified_race(identity))
+        return jsonify(race_response_with_deadlines(get_verified_race(identity), identity))
     except (ValueError, requests.RequestException) as exc:
         return jsonify({"error": fetch_error(exc)}), 502
 
@@ -1698,7 +1715,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       sourceController = null;
     }
 
-    function loadSelectedRace() {
+    function loadSelectedRace(waitForSchedule = false) {
       invalidateRaceRequests();
       selectedDate = null;
       updateHeader();
@@ -1709,13 +1726,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById('pasteText').value = '';
       const status = document.getElementById('fetchStatus');
       status.classList.remove('hidden');
-      status.textContent = `${selectedVenue.name} ${selectedRace}R：取得中…`;
+      status.textContent = waitForSchedule ? `${selectedVenue.name}：締切時刻を確認中…` : `${selectedVenue.name} ${selectedRace}R：取得中…`;
       historyStatus.textContent = '';
       clearPrediction('データ取得中');
       renderBoatInputs();
       paintRaceSchedule();
       document.getElementById('refreshRaceBtn').classList.add('hidden');
-      void openSelectedRace();
+      if (waitForSchedule) {
+        document.getElementById('headerTitle').textContent = selectedVenue.name + '　締切確認中…';
+      } else void openSelectedRace();
     }
 
     async function openSelectedRace() {
@@ -1774,7 +1793,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         card?.classList.toggle('venue-no-meeting', notHeld);
         if (card) card.style.display = notHeld ? 'none' : '';
       });
-      if (known) scheduleVenueDeadlineSweep();
+      if (known) {
+        for (const code of venueDay.codes) paintVenueDeadline(code,getScheduledTimes(venueDay.day,code));
+        scheduleVenueDeadlineSweep();
+      }
     }
 
     let venueDayRetries = 0;
@@ -1814,46 +1836,108 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }, 1000);
     }
 
-    async function loadVenueNextDeadlines() {
-      if (venueDeadlineSweep || !venueListVisible() || !venueDay || venueDay.day !== jstDate()) return;
-      const day = venueDay.day;
-      const parts = new Intl.DateTimeFormat('en-US', {timeZone:'Asia/Tokyo', hour:'2-digit', minute:'2-digit', hour12:false}).formatToParts(new Date());
-      const nowHM = String(parts.find(p => p.type === 'hour').value).padStart(2, '0') + ':' + String(parts.find(p => p.type === 'minute').value).padStart(2, '0');
-      venueDeadlineSweep = true;
-      try {
-        for (const code of venueDay.codes) {
-          // Let the individual screen take priority. At most one list request is in flight.
-          if (!venueListVisible() || venueDay?.day !== day) break;
-          const el = document.querySelector(`[data-next="${code}"]`);
-          if (!el) continue;
-          const key = day + ':' + code;
-          let info = scheduledTimes.get(key);
-          if (!info || Date.now() - info.at >= 180000) {
-            if (scheduleRequests.has(key)) continue;
-            scheduleRequests.set(key, true);
-            try {
-              const res = await fetch('/api/race/deadlines?' + new URLSearchParams({day, venue: code}), {cache:'no-store'});
-              const data = res.ok ? await res.json() : null;
-              if (data?.day === day && data?.venue === code) {
-                info = {at: Date.now(), times: data.deadlines};
-                scheduledTimes.set(key, info);
-              }
-            } catch {} finally {
-              scheduleRequests.delete(key);
-              // Reuse a list request already on the wire when the selected venue is the same.
-              if (!venueListVisible() && selectedVenue?.code === code &&
-                  (selectedDate || jstDate()) === day) paintRaceSchedule();
-            }
-          }
-          if (!info?.times) { el.textContent = ''; continue; }
-          const upcoming = Object.entries(info.times)
-            .filter(([, t]) => /^\d{2}:\d{2}$/.test(t) && t > nowHM)
-            .sort((a, b) => a[1].localeCompare(b[1]));
-          el.textContent = upcoming.length ? `次 ${upcoming[0][0]}R ${upcoming[0][1]}` : '本日終了';
-        }
-      } finally {
-        venueDeadlineSweep = false;
+    const deadlineStorageKey = (day, code) => 'kyotei-cloud-deadlines-v1:' + day + ':' + code;
+
+    function normalizedDeadlines(times) {
+      const clean = {};
+      if (!times || typeof times !== 'object') return clean;
+      for (const [race, raw] of Object.entries(times)) {
+        if (!/^(?:[1-9]|1[0-2])$/.test(race) || typeof raw !== 'string') continue;
+        if (/^(?:[01]?[0-9]|2[0-3]):[0-5][0-9]$/.test(raw)) clean[race] = raw.padStart(5,'0');
+        else if (/^(中止|中止順延|不成立)$/.test(raw)) clean[race] = raw;
       }
+      return clean;
+    }
+
+    function getScheduledTimes(day, code) {
+      const key = day + ':' + code;
+      if (scheduledTimes.has(key)) return scheduledTimes.get(key);
+      try {
+        const stored = JSON.parse(localStorage.getItem(deadlineStorageKey(day,code)) || 'null');
+        const times = normalizedDeadlines(stored?.times);
+        if (Object.keys(times).length) {
+          const info = {at:Number(stored.at)||0, times};
+          scheduledTimes.set(key,info);
+          return info;
+        }
+      } catch {}
+      return null;
+    }
+
+    function rememberSchedule(data, day, code) {
+      if (data?.day !== day || data?.venue !== code) return getScheduledTimes(day,code);
+      const times = normalizedDeadlines(data.deadlines);
+      if (!Object.keys(times).length) return getScheduledTimes(day,code);
+      const info = {at:Date.now(), times:{...(getScheduledTimes(day,code)?.times || {}), ...times}};
+      scheduledTimes.set(day+':'+code,info);
+      try { localStorage.setItem(deadlineStorageKey(day,code),JSON.stringify(info)); } catch {}
+      return info;
+    }
+
+    function completeSchedule(info) {
+      return !!info?.times && Object.keys(info.times).length===12;
+    }
+
+    function getVenueDeadlines(day,code) {
+      const key=day+':'+code, existing=getScheduledTimes(day,code);
+      if (completeSchedule(existing)) return Promise.resolve(existing);
+      if (scheduleRequests.has(key)) return scheduleRequests.get(key);
+      if (existing && Date.now()-existing.at<180000) return Promise.resolve(existing);
+      const task = (async () => {
+        try {
+          const res = await fetch('/api/race/deadlines?' + new URLSearchParams({day,venue:code}), {cache:'no-store'});
+          const data = res.ok ? await res.json() : null;
+          return rememberSchedule(data,day,code);
+        } catch { return getScheduledTimes(day,code); }
+      })();
+      scheduleRequests.set(key,task);
+      void task.finally(() => {
+        scheduleRequests.delete(key);
+        if (!venueListVisible() && selectedVenue?.code===code && (selectedDate||jstDate())===day) paintRaceSchedule();
+      });
+      return task;
+    }
+
+    function nextRaceEntry(info, nowHM = null) {
+      if (!nowHM) {
+        const parts = new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Tokyo',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).formatToParts(new Date());
+        nowHM = parts.find(p=>p.type==='hour').value + ':' + parts.find(p=>p.type==='minute').value;
+      }
+      return Object.entries(info?.times || {})
+        .filter(([,t])=>/^[0-2]\d:[0-5]\d$/.test(t) && t>nowHM)
+        .sort((a,b)=>a[1].localeCompare(b[1]) || Number(a[0])-Number(b[0]))[0] || null;
+    }
+
+    function initialRace(info) {
+      const upcoming = nextRaceEntry(info);
+      if (upcoming) return Number(upcoming[0]);
+      // When the day is over, show the latest confirmed race, not the first.
+      const finished = Object.entries(info?.times || {}).filter(([,t])=>/^[0-2]\d:[0-5]\d$/.test(t))
+        .sort((a,b)=>b[1].localeCompare(a[1]) || Number(b[0])-Number(a[0]));
+      return finished.length ? Number(finished[0][0]) : 1;
+    }
+
+    function paintVenueDeadline(code, info) {
+      const el = document.querySelector(`[data-next="${code}"]`);
+      if (!el) return;
+      const next = nextRaceEntry(info);
+      el.textContent = next ? `次 ${next[0]}R ${next[1]}` : completeSchedule(info) ? '本日終了' : '';
+    }
+
+    async function loadVenueNextDeadlines() {
+      if (venueDeadlineSweep || !venueListVisible() || !venueDay || venueDay.day!==jstDate()) return;
+      const day=venueDay.day;
+      venueDeadlineSweep=true;
+      try {
+        // Paint every cached venue immediately, then request only unconfirmed times.
+        for (const code of venueDay.codes) paintVenueDeadline(code,getScheduledTimes(day,code));
+        for (const code of venueDay.codes) {
+          if (!venueListVisible() || venueDay?.day!==day) break;
+          if (completeSchedule(getScheduledTimes(day,code))) continue;
+          const info=await getVenueDeadlines(day,code);
+          if (venueDay?.day===day) paintVenueDeadline(code,info);
+        }
+      } finally { venueDeadlineSweep=false; }
     }
 
     function paintRaceSchedule() {
@@ -1861,7 +1945,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const key = day + ':' + code;
       const known = venueDay?.day === day;
       const expected = known && venueDay.codes.has(code);
-      const info = scheduledTimes.get(key);
+      const info = getScheduledTimes(day,code);
       const value = info?.times?.[selectedRace];
       const loading = scheduleRequests.has(key);
       const exists = value || (info && Object.keys(info.times).length);
@@ -1878,25 +1962,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     async function loadRaceSchedule() {
       const day = selectedDate || jstDate(), code = selectedVenue.code;
-      const key = day + ':' + code;
       if (day === jstDate()) await loadVenueDay();
       if (code !== selectedVenue.code || day !== (selectedDate || jstDate())) return;
       if (venueDay?.day === day && !venueDay.codes.has(code)) { paintRaceSchedule(); return; }
-      if (Date.now() - (scheduledTimes.get(key)?.at || 0) < 180000 || scheduleRequests.has(key)) {
-        paintRaceSchedule();
-        return;
-      }
-      scheduleRequests.set(key, true);
+      const pending = getVenueDeadlines(day,code);
       paintRaceSchedule();
-      try {
-        const res = await fetch('/api/race/deadlines?' + new URLSearchParams({day,venue:code}), {cache:'no-store'});
-        const data = res.ok ? await res.json() : null;
-        if (data?.day === day && data?.venue === code)
-          scheduledTimes.set(key,{at:Date.now(), times:data.deadlines});
-      } catch {} finally {
-        scheduleRequests.delete(key);
-        if (code === selectedVenue.code && day === (selectedDate || jstDate())) paintRaceSchedule();
-      }
+      await pending;
+      if (code === selectedVenue.code && day === (selectedDate || jstDate())) paintRaceSchedule();
     }
 
     const historyBox = document.getElementById('predictionHistory');
@@ -2134,19 +2206,30 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       });
     }
 
-    function openVenue(v) {
+    async function openVenue(v) {
       clearTimeout(venueDeadlineTimer);
       venueDeadlineTimer = null;
       selectedVenue = v;
-      selectedRace = 1;
+      selectedDate = null;
+      const day=jstDate(), info=getScheduledTimes(day,v.code);
+      const knownNotHeld=venueDay?.day===day && !venueDay.codes.has(v.code);
+      selectedRace = completeSchedule(info) || knownNotHeld ? initialRace(info) : 0;
       document.getElementById('venuesView').classList.add('hidden');
       document.getElementById('raceView').classList.remove('hidden');
       document.getElementById('backBtn').classList.remove('hidden');
       document.getElementById('venueType').value = v.type;
       updateHeader();
       renderRaceBar();
-      loadSelectedRace();
+      loadSelectedRace(selectedRace===0);
       window.scrollTo({ top: 0, behavior: 'smooth' });
+      if (selectedRace!==0) return;
+      const attempt=fetchAttempt;
+      const schedule=await getVenueDeadlines(day,v.code);
+      if (attempt!==fetchAttempt || selectedVenue.code!==v.code || selectedRace!==0 ||
+          venueListVisible() || jstDate()!==day) return;
+      selectedRace=initialRace(schedule);
+      renderRaceBar();
+      loadSelectedRace();
     }
 
     function showVenues() {
@@ -2157,7 +2240,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById('headerTitle').textContent = '全国24場 レース場一覧';
       document.getElementById('headerSub').textContent = '場をタップして予想画面を開く';
       void loadVenueDay();
-      if (venueDay?.day === jstDate()) scheduleVenueDeadlineSweep();
+      if (venueDay?.day === jstDate()) {
+        for (const code of venueDay.codes) paintVenueDeadline(code,getScheduledTimes(venueDay.day,code));
+        scheduleVenueDeadlineSweep();
+      }
     }
 
     function updateHeader() {
@@ -2463,6 +2549,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const pre = early.ok ? await readJsonResponse(early) : null;
             if (!current()) return;
             if (pre?.boats?.length === 6) {
+              if (pre.schedule) rememberSchedule(pre.schedule,jstDate(),venue);
               selectedDate = /^([0-9]{8})\s/.exec(pre.raceName || "")?.[1] || null;
               updateHeader();
               boats = pre.boats;
@@ -2489,7 +2576,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           return;
         }
         selectedDate = /^([0-9]{8})\s/.exec(data.raceName || "")?.[1] || null;
+        if (selectedDate && data.schedule) rememberSchedule(data.schedule,selectedDate,venue);
         updateHeader();
+        paintRaceSchedule();
         boats = data.boats;
         renderBoatInputs();
         document.getElementById('refreshRaceBtn').classList.add('hidden');
@@ -2502,7 +2591,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (current()) status.textContent = data.missing
           ? `${data.raceName}：確認できた項目のみ反映。空欄は未取得です。`
           : `${data.raceName}：6艇分を反映しました（${data.source}）。`;
-        if (current() && (!automatic || !scheduledTimes.has((selectedDate || jstDate()) + ':' + venue))) void loadRaceSchedule();
+        if (current() && (!automatic || !completeSchedule(getScheduledTimes(selectedDate || jstDate(),venue)))) void loadRaceSchedule();
       } catch (err) {
         if (current()) {
           if (automatic) void loadRaceSchedule();
@@ -2806,6 +2895,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     renderVenueGrid();
     void loadVenueDay();
+    setInterval(() => {
+      if (!venueListVisible() || venueDay?.day !== jstDate()) return;
+      for (const code of venueDay.codes) paintVenueDeadline(code,getScheduledTimes(venueDay.day,code));
+    }, 30000);
     void loadImported(jstDate());
     void syncExistingHistory();
   </script>
