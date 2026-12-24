@@ -1580,13 +1580,51 @@ def daily_official_results(day):
         return results, stale, payouts
 
 
+# Display-only reference score: fitted on 2026-12-23; checked on 2026-12-24.
+# No outcome, live odds, changes to tickets, or changes to stored predictions.
+def overlap_expectation(pre, miyuki, omega):
+    if not isinstance(pre, dict) or not isinstance(miyuki, dict) or not isinstance(omega, dict):
+        return None
+    def keys(rows):
+        return {k for x in rows if isinstance(k := x.get("key") if isinstance(x, dict) else x, str)
+                and re.fullmatch(r"[1-6]-[1-6]-[1-6]", k) and len(set(k.split("-"))) == 3}
+    cloud = keys((pre.get("combos") or [])[:10])
+    m = keys(miyuki.get("tickets") or [])
+    o = keys((omega.get("main") or []) + (omega.get("osae") or []))
+    if len(cloud) != 10 or not m or not o:
+        return None
+    ranked = pre.get("ranked") or []
+    if len(ranked) != 6:
+        return None
+    w = {str(r.get("id")):r.get("winProb") for r in ranked}
+    if set(w) != set("123456") or any(type(v) not in (int,float) or not math.isfinite(v) or v <= 0 for v in w.values()):
+        return None
+    overlap = (cloud & m) | (cloud & o) | (m & o)
+    triple = cloud & m & o
+    if not overlap:
+        return 0
+    total = sum(w.values())
+    def mass(t):
+        a,b,c = t.split("-")
+        return w[a]/total * w[b]/(total-w[a]) * w[c]/(total-w[a]-w[b])
+    def heads(tickets):
+        n = {i:sum(t.startswith(i+"-") for t in tickets) for i in "123456"}
+        return {i for i,v in n.items() if v == max(n.values())}
+    features = (sum(mass(t) for t in sorted(overlap)),len(overlap),
+                sum(mass(t) for t in sorted(triple)),int(bool(heads(cloud)&heads(m)&heads(o))))
+    means = (.2014409118957879,8.131944444444445,.07414366834357616,.7361111111111112)
+    std = (.06969554122557636,1.463664198442549,.052468958815975957,.4407397681284008)
+    weights = (.3732377644316842,.0763301093613798,.09778641821276686,.01881460280385192)
+    z = .03003086367192036 + sum(a*(x-mu)/sd for a,x,mu,sd in zip(weights,features,means,std))
+    return math.floor(100/(1+math.exp(-max(-30,min(30,z)))))
+
 @app.get("/api/race/daily-hits")
 def api_daily_hits():
     day = request.args.get("day","")
     if day != datetime.now(JST).strftime("%Y%m%d"):
         return jsonify({"error":"本日の日付を確認してください。"}),400
     results, stale, payouts = daily_official_results(day)
-    records, imports, storage_ok = [], {}, True
+    records, imports, storage_ok, overlap_scores = [], {}, True, {}
     try:
         iso=datetime.strptime(day,"%Y%m%d").date().isoformat()
         imports=read_imported_day(iso)
@@ -1594,11 +1632,26 @@ def api_daily_hits():
             with connect_import_storage() as connection:
                 for phase in ("pre","post"):
                     rows=connection.execute(_NATIVE_DAY_LIST,(iso,phase)).fetchall()
-                    records.extend({"key":r["key"],"combos":r["combos"]} for row in rows if (r:=safe_native_display(row[0])) is not None)
+                    for row in rows:
+                        r = safe_native_display(row[0])
+                        if r is None:
+                            continue
+                        records.append({"key":r["key"],"combos":r["combos"]})
+                        if phase == "pre":
+                            # The reference score is based on the same saved first record, never a live recalculation.
+                            k = (r["venue"],r["race"])
+                            m = next((x for x in imports.get("miyuki",[]) if (x.get("jcd"),x.get("raceNo")) == k),None)
+                            o = next((x for x in imports.get("omega",[]) if (x.get("jcd"),x.get("raceNo")) == k),None)
+                            try:
+                                score = overlap_expectation(r,m,o)
+                                if score is not None:
+                                    overlap_scores[k[0]+"-"+str(k[1])] = score
+                            except (ValueError,TypeError,KeyError,ZeroDivisionError):
+                                pass
     except Exception:
         storage_ok=False
     return jsonify({"day":day,"results":results,"payouts":payouts,"stale":stale,"storageOk":storage_ok,
-                    "records":records,"miyuki":imports.get("miyuki",[]),"omega":imports.get("omega",[])})
+                    "records":records,"miyuki":imports.get("miyuki",[]),"omega":imports.get("omega",[]),"overlapScores":overlap_scores if storage_ok else {}})
 
 
 HTML_TEMPLATE = r"""<!DOCTYPE html>
@@ -1736,6 +1789,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div class="flex gap-1.5 overflow-x-auto no-scrollbar" id="raceBar"></div>
       <p id="raceSchedule" class="mt-2 text-xs font-bold text-slate-600" aria-live="polite"></p>
       <p id="raceHitLegend" class="mt-1 text-[10px] text-slate-600"></p>
+      <p id="overlapExpectation" class="mt-1 text-xs font-bold text-slate-700" aria-live="polite">展示前 総合期待度：未確認</p>
     </div>
 
     <!-- URL Fetch Card -->
@@ -2502,7 +2556,38 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if(!state||Date.now()-state.at>=120000)void loadRaceHitBadges(day,true);
     }
 
+    function overlapScoreFor(day,code,race) {
+      const scores=dailyHitCache.get(day)?.overlapScores;
+      const n=scores?.[code+'-'+race];
+      return Number.isInteger(n)&&n>=0&&n<=100 ? n : null;
+    }
+
+    function overlapScoreText(n) {
+      return n===null?'未確認':n+'点';
+    }
+
+    function drawBatchOverlap(row) {
+      if(!row.overlapLine || batch?.phase!=='pre')return;
+      const score=overlapScoreFor(batch.day,row.venue,row.race);
+      row.overlapLine.textContent='展示前 総合期待度 '+overlapScoreText(score)+'（参考・Cloud10点固定）';
+    }
+
+    function drawOverlapScores() {
+      const day=selectedDate||jstDate(), code=selectedVenue?.code;
+      const el=document.getElementById('overlapExpectation');
+      if(el && !venueListVisible()) {
+        const score=overlapScoreFor(day,code,selectedRace);
+        el.textContent='展示前 2つ以上の総合期待度：'+overlapScoreText(score)+'（参考・Cloud10点固定／確率ではありません）';
+      }
+      for(const el of document.querySelectorAll('#raceBar [data-overlap-race]')){
+        const n=overlapScoreFor(day,code,Number(el.dataset.overlapRace));
+        el.textContent='期待 '+(n===null?'―':n+'点');
+      }
+      if(batch?.phase==='pre')batch.rows.forEach(drawBatchOverlap);
+    }
+
     function drawRaceHitBadges() {
+      drawOverlapScores();
       const day=selectedDate||jstDate(), code=selectedVenue?.code, state=dailyHitCache.get(day);
       const legend=document.getElementById('raceHitLegend');
       if (!legend || venueListVisible()) return;
@@ -2563,9 +2648,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               }
             }catch{}
           }
-          dailyHitCache.set(day,{at:Date.now(),results:{...(old?.results||{}),...(data.results||{})},payouts:{...(old?.payouts||{}),...(data.payouts||{})},saved,imported,stale:!!data.stale||!data.storageOk});
+          dailyHitCache.set(day,{at:Date.now(),results:{...(old?.results||{}),...(data.results||{})},payouts:{...(old?.payouts||{}),...(data.payouts||{})},saved,imported,overlapScores:data.storageOk&&data.overlapScores&&typeof data.overlapScores==='object'?data.overlapScores:{},stale:!!data.stale||!data.storageOk});
         }catch{
-          dailyHitCache.set(day,{at:Date.now(),results:old?.results||{},payouts:old?.payouts||{},saved:old?.saved||new Map(),imported:old?.imported||new Map(),stale:true});
+          dailyHitCache.set(day,{at:Date.now(),results:old?.results||{},payouts:old?.payouts||{},saved:old?.saved||new Map(),imported:old?.imported||new Map(),overlapScores:{},stale:true});
         }
         drawRaceHitBadges();
         drawVenueHitCounts();
@@ -2580,6 +2665,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       bar.innerHTML = Array.from({ length: 12 }, (_, i) => i + 1).map(r => `
         <button data-r="${r}" aria-label="${r}R" class="r-btn px-2.5 py-1.5 rounded-lg text-xs font-extrabold whitespace-nowrap ${r===selectedRace?'bg-sky-700 text-white':'bg-slate-100 text-slate-700'}">
           <span>${r}R</span><span class="block text-[9px] font-normal" data-cutoff="${r}">—</span>
+          <span class="block text-[9px] font-bold" data-overlap-race="${r}">期待 ―</span>
           <span class="race-hit-grid" data-hit-race="${r}"></span>
         </button>
       `).join('');
@@ -3096,6 +3182,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         paintWinningTickets(row.line);
       } else row.line.textContent+=row.reason;
       drawCombined(row);
+      if(phase==='pre')drawBatchOverlap(row);
     }
 
     function prepareBatch(schedule, phase) {
@@ -3116,7 +3203,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           const comboLine = document.createElement('div');
           comboLine.className = 'py-1 pl-2 text-[11px] text-slate-700';
           group.appendChild(comboLine);
-          rows.push({ venue: venue.code, race, status: 'pending', line, comboLine });
+          let overlapLine=null;
+          if(phase==='pre'){
+            overlapLine=document.createElement('div');
+            overlapLine.className='pl-2 text-[11px] font-bold text-slate-600';
+            overlapLine.textContent='展示前 総合期待度 未確認（参考・Cloud10点固定）';
+            group.appendChild(overlapLine);
+          }
+          rows.push({ venue: venue.code, race, status: 'pending', line, comboLine, overlapLine });
         }
         allResults.appendChild(group);
         groups.push(group);
