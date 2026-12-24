@@ -1723,6 +1723,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <!-- Populated by JS -->
     </div>
 
+    <p class="text-center text-[10px] text-slate-500">🎯 Cloud展示前10点・展示後6点のいずれか的中（1Rにつき1件、締切後保存含む）</p>
     <p class="text-center text-[10px] text-slate-500 pt-1">
       ※ 本日の開催日程・締切時刻は公式情報をご確認ください。予想画面のURL入力欄から外部ページ取得も試せます。
     </p>
@@ -2349,6 +2350,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             </div>
             <div data-meet="${v.code}" class="text-[9px] font-bold text-slate-600">開催未確認</div>
             <div data-next="${v.code}" class="text-[9px] font-bold text-sky-800"></div>
+            <div data-cloud-hits="${v.code}" class="text-xs font-extrabold text-sky-800">🎯 ―/12</div>
           </div>
         </button>
       `).join('');
@@ -2397,6 +2399,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById('headerTitle').textContent = '全国24場 レース場一覧';
       document.getElementById('headerSub').textContent = '場をタップして予想画面を開く';
       void loadVenueDay();
+      drawVenueHitCounts();
+      setTimeout(refreshVenueHitCounts, 1000);
       if (venueDay?.day === jstDate()) {
         for (const code of venueDay.codes) paintVenueDeadline(code,getScheduledTimes(venueDay.day,code));
         scheduleVenueDeadlineSweep();
@@ -2460,6 +2464,40 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
+    // Same saved tickets as C前/C後, count each race at most once.
+    function venueCloudHitCount(state, day, code) {
+      let hits=0, checked=0;
+      for(let race=1;race<=12;race++) {
+        const actual=state?.results?.[code+'-'+race];
+        if(!actual?.length)continue;
+        const pre=hitTicketKeys(state.saved.get(day+':'+code+':'+race+':pre')).slice(0,10);
+        const post=hitTicketKeys(state.saved.get(day+':'+code+':'+race+':post')).slice(0,6);
+        if(!pre.length&&!post.length)continue;
+        checked++;
+        if(hitStatus(actual,pre)==='hit'||hitStatus(actual,post)==='hit')hits++;
+      }
+      return {hits,checked};
+    }
+
+    function drawVenueHitCounts() {
+      const day=jstDate(), state=dailyHitCache.get(day);
+      for(const el of document.querySelectorAll('#venueGrid [data-cloud-hits]')) {
+        const code=el.dataset.cloudHits;
+        if(!code)continue;
+        const {hits,checked}=venueCloudHitCount(state,day,code);
+        el.textContent='🎯 '+(checked?hits:'―')+'/12';
+        el.title='Cloud 展示前10点・展示後6点のどちらか的中（同一レースは1件、締切後保存含む）｜照合済 '+checked+'/12'+(state?.stale?'｜更新未確認':'');
+        el.setAttribute('aria-label',el.textContent+' '+el.title);
+      }
+    }
+
+    function refreshVenueHitCounts() {
+      if(!venueListVisible()||document.hidden||batchRunning)return;
+      const day=jstDate(), state=dailyHitCache.get(day);
+      drawVenueHitCounts();
+      if(!state||Date.now()-state.at>=120000)void loadRaceHitBadges(day,true);
+    }
+
     function drawRaceHitBadges() {
       const day=selectedDate||jstDate(), code=selectedVenue?.code, state=dailyHitCache.get(day);
       const legend=document.getElementById('raceHitLegend');
@@ -2493,7 +2531,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     async function loadRaceHitBadges(day=jstDate(), allowList=false) {
       if ((!allowList && venueListVisible()) || day!==jstDate()) return;
       const old=dailyHitCache.get(day);
-      if (old && Date.now()-old.at<90000) {drawRaceHitBadges();paintWinningTickets();return;}
+      if (old && Date.now()-old.at<90000) {drawRaceHitBadges();drawVenueHitCounts();paintWinningTickets();return;}
       if(dailyHitInflight.has(day))return dailyHitInflight.get(day);
       const task=(async()=>{
         try {
@@ -2526,6 +2564,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           dailyHitCache.set(day,{at:Date.now(),results:old?.results||{},payouts:old?.payouts||{},saved:old?.saved||new Map(),imported:old?.imported||new Map(),stale:true});
         }
         drawRaceHitBadges();
+        drawVenueHitCounts();
         paintWinningTickets();
       })();
       dailyHitInflight.set(day,task);
@@ -3193,7 +3232,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     renderVenueGrid();
     void loadVenueDay();
+    setTimeout(refreshVenueHitCounts,1000);
     setInterval(() => {
+      refreshVenueHitCounts();
       if (!venueListVisible() || venueDay?.day !== jstDate()) return;
       for (const code of venueDay.codes) paintVenueDeadline(code,getScheduledTimes(venueDay.day,code));
     }, 30000);
