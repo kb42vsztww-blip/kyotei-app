@@ -1723,7 +1723,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <!-- Populated by JS -->
     </div>
 
-    <p class="text-center text-[10px] text-slate-500">🎯 Cloud展示前10点・展示後6点のいずれか的中（1Rにつき1件、締切後保存含む）</p>
+    <p class="text-center text-[10px] text-slate-500">🎯 MIYUKI・Ω・Cloudのどれか的中（1Rにつき1件、締切後保存含む）</p>
     <p class="text-center text-[10px] text-slate-500 pt-1">
       ※ 本日の開催日程・締切時刻は公式情報をご確認ください。予想画面のURL入力欄から外部ページ取得も試せます。
     </p>
@@ -2464,17 +2464,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
     }
 
-    // Same saved tickets as C前/C後, count each race at most once.
-    function venueCloudHitCount(state, day, code) {
+    // Any of the three sources can count; never count the same race twice.
+    function venueCombinedHitCount(state, day, code) {
       let hits=0, checked=0;
       for(let race=1;race<=12;race++) {
         const actual=state?.results?.[code+'-'+race];
         if(!actual?.length)continue;
         const pre=hitTicketKeys(state.saved.get(day+':'+code+':'+race+':pre')).slice(0,10);
         const post=hitTicketKeys(state.saved.get(day+':'+code+':'+race+':post')).slice(0,6);
-        if(!pre.length&&!post.length)continue;
+        const imported=state.imported.get(code+'-'+race);
+        const m=hitTicketKeys(imported?.miyuki?.tickets);
+        const o=hitTicketKeys([...(imported?.omega?.main||[]),...(imported?.omega?.osae||[])]);
+        const picks=[...pre,...post,...m,...o];
+        if(!picks.length)continue;
         checked++;
-        if(hitStatus(actual,pre)==='hit'||hitStatus(actual,post)==='hit')hits++;
+        if(hitStatus(actual,picks)==='hit')hits++;
       }
       return {hits,checked};
     }
@@ -2484,9 +2488,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       for(const el of document.querySelectorAll('#venueGrid [data-cloud-hits]')) {
         const code=el.dataset.cloudHits;
         if(!code)continue;
-        const {hits,checked}=venueCloudHitCount(state,day,code);
+        const {hits,checked}=venueCombinedHitCount(state,day,code);
         el.textContent='🎯 '+(checked?hits:'―')+'/12';
-        el.title='Cloud 展示前10点・展示後6点のどちらか的中（同一レースは1件、締切後保存含む）｜照合済 '+checked+'/12'+(state?.stale?'｜更新未確認':'');
+        el.title='MIYUKI・Ω・Cloud 展示前10点／展示後6点のどれか的中（同一レースは1件、締切後保存含む）｜照合済 '+checked+'/12'+(state?.stale?'｜更新未確認':'');
         el.setAttribute('aria-label',el.textContent+' '+el.title);
       }
     }
