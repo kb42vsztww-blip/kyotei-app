@@ -535,6 +535,16 @@ def daily_codes(html, day):
     return codes
 
 
+# Official cancellation confirmed for this date only (2026-12-26 07:39 JST).
+# Preserve all previously saved predictions; do not carry the exception to another day.
+CONFIRMED_CANCELLED = {"20261226": {"10": "中止順延"}}
+# Latest verified official Omura schedule on this date. Use only as a fallback
+# if the official source cannot be fetched; later official updates take precedence.
+OMURA_CHANGED_DAY = "20261226"
+OMURA_CONFIRMED_TIMES = dict(enumerate(
+    ("16:21", "16:43", "17:05", "17:27", "17:49", "18:11",
+     "18:33", "18:55", "19:22", "19:54", "20:22", "20:50"), 1))
+
 SCHEDULE_TTL_SECONDS = 1800
 
 
@@ -591,6 +601,8 @@ def cached_deadlines(day, code):
         return None
     # A complete verified schedule belongs to one date and venue. A missing
     # race/time still expires for retry; ordinary race page reads can update it.
+    if day == OMURA_CHANGED_DAY and code == "24":
+        return entry[1] if time.monotonic() - entry[0] < 60 else None
     return entry[1] if len(entry[1]) == 12 or time.monotonic() - entry[0] < _DEADLINE_TTL_SECONDS else None
 
 
@@ -861,7 +873,10 @@ def api_today():
     if day is not None and not allowed_pre_day(day):
         return jsonify({"error": "本日または翌日を指定してください。"}), 400
     try:
-        return jsonify(today_schedule(day) if day else today_schedule())
+        schedule = today_schedule(day) if day else today_schedule()
+        cancelled = CONFIRMED_CANCELLED.get(schedule["day"], {})
+        return jsonify({**schedule, "venues": [v for v in schedule["venues"] if v["code"] not in cancelled],
+                        "cancelled": cancelled})
     except (ValueError, requests.RequestException):
         return jsonify({"error": "公式の開催一覧を取得できませんでした。"}), 502
 
@@ -884,6 +899,8 @@ def api_today_predict():
         return jsonify({"error": "公式の開催一覧を取得できませんでした。"}), 502
     if day != schedule["day"]:
         return jsonify({"error": "日付が変わりました。開催一覧の取得からやり直してください。"}), 409
+    if code in CONFIRMED_CANCELLED.get(schedule["day"], {}):
+        return jsonify({"error": "開催中止", "status": "cancelled"}), 409
     venue = next((v for v in schedule["venues"] if v["code"] == code), None)
     if venue is None:
         return jsonify({"error": "指定日の開催一覧にない場です。"}), 404
@@ -943,6 +960,9 @@ def api_deadlines():
         return jsonify({"error": "開催日・場を確認してください。"}), 400
     try:
         datetime.strptime(day, "%Y%m%d")
+        cancelled = CONFIRMED_CANCELLED.get(day, {}).get(code)
+        if cancelled:
+            return jsonify({"day": day, "venue": code, "deadlines": {i: cancelled for i in range(1, 13)}})
         with _DEADLINE_LOCK:
             cached = cached_deadlines(day, code)
         if cached is not None:
@@ -961,6 +981,12 @@ def api_deadlines():
                 raise ValueError("公式の締切予定を確認できません。")
         return jsonify({"day": day, "venue": code, "deadlines": times})
     except (ValueError, requests.RequestException):
+        if day == OMURA_CHANGED_DAY and code == "24":
+            with _DEADLINE_LOCK:
+                previous = _DEADLINE_CACHE.get((day, code))
+                fallback = {**OMURA_CONFIRMED_TIMES, **(previous[1] if previous else {})}
+                _DEADLINE_CACHE[(day, code)] = (time.monotonic(), fallback)
+            return jsonify({"day": day, "venue": code, "deadlines": fallback})
         return jsonify({"error": "公式の締切予定を確認できません。"}), 502
 
 
@@ -1999,11 +2025,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     function updateVenueBadges() {
       const known = venueDay?.day === jstDate();
       document.getElementById('venueGrid').querySelectorAll('[data-meet]').forEach(el => {
+        const cancelled = known && venueDay.cancelled?.[el.dataset.meet];
         const notHeld = known && !venueDay.codes.has(el.dataset.meet);
-        el.textContent = !known ? '開催未確認' : notHeld ? '開催なし' : '開催あり';
+        el.textContent = cancelled || (!known ? '開催未確認' : notHeld ? '開催なし' : '開催あり');
         const card = el.closest('.venue-card');
-        card?.classList.toggle('venue-no-meeting', notHeld);
-        if (card) card.style.display = notHeld ? 'none' : '';
+        card?.classList.toggle('venue-no-meeting', notHeld || !!cancelled);
+        if (card) card.style.display = notHeld && !cancelled ? 'none' : '';
+        if (cancelled) {
+          const next = card?.querySelector('[data-next]');
+          if (next) next.textContent = '';
+        }
       });
       if (known) {
         for (const code of venueDay.codes) paintVenueDeadline(code,getScheduledTimes(venueDay.day,code));
@@ -2021,7 +2052,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           if (!res.ok) return;
           const data = await res.json();
           if (Array.isArray(data.venues)) {
-            venueDay = {day:data.day, codes:new Set(data.venues.map(v=>v.code))};
+            venueDay = {day:data.day, codes:new Set(data.venues.map(v=>v.code)), cancelled:data.cancelled || {}};
+            for (const [code,status] of Object.entries(venueDay.cancelled)) {
+              rememberSchedule({day:data.day,venue:code,deadlines:Object.fromEntries(Array.from({length:12},(_,i)=>[i+1,status]))},data.day,code);
+            }
             venueDayRetries = 0;
             updateVenueBadges();
           }
@@ -2090,15 +2124,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       return !!info?.times && Object.keys(info.times).length===12;
     }
 
+    const omuraChangedDay = (day,code) => day==='20261226' && code==='24';
+    let omuraDeadlineCheckedAt = 0;
     function getVenueDeadlines(day,code) {
       const key=day+':'+code, existing=getScheduledTimes(day,code);
-      if (completeSchedule(existing)) return Promise.resolve(existing);
+      const changed=omuraChangedDay(day,code);
+      if (!changed && completeSchedule(existing)) return Promise.resolve(existing);
+      if (changed && completeSchedule(existing) && Date.now()-omuraDeadlineCheckedAt<60000) return Promise.resolve(existing);
       if (scheduleRequests.has(key)) return scheduleRequests.get(key);
-      if (existing && Date.now()-existing.at<180000) return Promise.resolve(existing);
+      if (!changed && existing && Date.now()-existing.at<180000) return Promise.resolve(existing);
       const task = (async () => {
         try {
           const res = await fetch('/api/race/deadlines?' + new URLSearchParams({day,venue:code}), {cache:'no-store'});
           const data = res.ok ? await res.json() : null;
+          if (changed && data?.day===day && data?.venue===code) omuraDeadlineCheckedAt=Date.now();
           return rememberSchedule(data,day,code);
         } catch { return getScheduledTimes(day,code); }
       })();
@@ -2145,7 +2184,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         for (const code of venueDay.codes) paintVenueDeadline(code,getScheduledTimes(day,code));
         for (const code of venueDay.codes) {
           if (!venueListVisible() || venueDay?.day!==day) break;
-          if (completeSchedule(getScheduledTimes(day,code))) continue;
+          if (!omuraChangedDay(day,code) && completeSchedule(getScheduledTimes(day,code))) continue;
           const info=await getVenueDeadlines(day,code);
           if (venueDay?.day===day) paintVenueDeadline(code,info);
         }
@@ -2161,9 +2200,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const value = info?.times?.[selectedRace];
       const loading = scheduleRequests.has(key);
       const exists = value || (info && Object.keys(info.times).length);
-      const meet = known ? (expected ? '開催あり' : '開催なし') : exists ? '開催あり' : '開催未確認';
+      const cancelled = known && venueDay.cancelled?.[code];
+      const meet = cancelled || (known ? (expected ? '開催あり' : '開催なし') : exists ? '開催あり' : '開催未確認');
       let current = '締切予定：' + (value || (loading ? '確認中…' : '未確認'));
-      if (known && !expected) current = '締切予定：対象なし';
+      if (cancelled) current = selectedRace + 'R：' + cancelled;
+      else if (known && !expected) current = '締切予定：対象なし';
       else if (/^(中止|中止順延|不成立)$/.test(value || '')) current = selectedRace + 'R：' + value;
       else if (value) current += '（日本時間）';
       document.getElementById('raceSchedule').textContent = meet + '　' + current;
@@ -3333,7 +3374,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     setTimeout(refreshVenueHitCounts,1000);
     setInterval(() => {
       refreshVenueHitCounts();
-      if (!venueListVisible() || venueDay?.day !== jstDate()) return;
+      const day=jstDate();
+      if (omuraChangedDay(day,'24') && (venueListVisible() || (selectedVenue?.code==='24' && (selectedDate||day)===day))) {
+        void getVenueDeadlines(day,'24').then(info=>{
+          if (venueListVisible()) paintVenueDeadline('24',info);
+          else if (selectedVenue?.code==='24' && (selectedDate||day)===day) paintRaceSchedule();
+        });
+      }
+      if (!venueListVisible() || venueDay?.day !== day) return;
       for (const code of venueDay.codes) paintVenueDeadline(code,getScheduledTimes(venueDay.day,code));
     }, 30000);
     void loadImported(jstDate());
